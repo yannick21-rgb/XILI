@@ -316,7 +316,20 @@ J1: noyau charge, mode long actif, console OK.
    IRQ12 démasquée).~~ **Fait** (J7-B1, 2026-11-08) : `ps2::init()` complet,
    gates J7.2/J7.3 BIOS + UEFI. Le no-op de `76172ca`..`29b79c0` masquait
    un bug du chargeur ELF (débordement du BSS sur la table de pages),
-   pas un problème PS/2 — corrigé. Reste : evdev, curseur en mode graphique.
+   pas un problème PS/2 — corrigé.
+   ~~Reste : evdev, curseur en mode graphique.~~
+   **Curseur logiciel en mode graphique — fait** (J7-B2, 2026-11-14) :
+   `fb::cursor_init/move/ready` câblé sur IRQ12 → `ps2::mouse_byte` →
+   `fb::cursor_move`, l'IRQ12 servie en anneau 3 (IF=1) sans préemption.
+   **Preuve** : 156 pixels différents entre deux `screendump` après
+   injections de mouvements souris via QMP, bbox `x 512..603 / y 384..442`
+   (+80/+40, curseur 12×19), 0 exception, reproductible.
+   Cause racine de l'octet parasite : IRQ12 *spurious* (le 8259 arme sa
+   demande à l'ACK `0xFA`, IRQ12 encore masqué ; au `unmask` le tampon de
+   sortie est vide → lecture de la valeur périmée `0xFA`, qui décalait le
+   regroupement des paquets en 3). Corrigé par une garde OBF/AUX sur le
+   statut `0x64` avant toute lecture de `0x60` (+ drain dans `ps2::init`).
+   Reste : evdev complet (en cours), compositeur, Wayland, Mesa.
 3. Compositeur maison (animations côté serveur, vsync, triple buffering).
 4. Wayland (protocole) + toolkit (GTK/Qt ou maison).
 5. Mesa : `llvmpipe` d'abord, puis pilote GPU Intel/AMD.

@@ -1,3 +1,37 @@
+## 2026-11-14 — J7-B2 : curseur logiciel — cause racine de l'octet parasite
+
+- **Preuve J7-B2 obtenue** : 156 pixels différents entre deux `screendump`
+  après 4 injections de mouvements souris via QMP, bbox `x 512..603 /
+  y 384..442` (= +80/+40, curseur 12×19), **0 exception**.
+- **Cause racine de l'octet parasite** (enfin identifiée, 5 jours de hunt) :
+  l'IRQ12 était une requête **spurious**. Le 8259 arme sa demande (bit IRR)
+  quand l'ACK `0xFA` de la souris est mis en file — IRQ12 est encore masqué
+  à ce moment (`ps2::init` : `outb(0x60, 0xF4)` → ACK, puis `unmask(12)`).
+  Le `unmask` livre alors cette demande alors que le tampon de sortie du
+  8042 est **VIDE** : le handler lisait `0x60` et obtenait la **dernière
+  valeur lue** (périmée = `0xFA`). Or `0xFA` a le bit 3 à 1 → il passait
+  la synchronisation et décalait le regroupement des paquets souris en 3
+  (`dx`/`dy` faux, bbox `512..683 / 64..402` au lieu de `512..843 / 384..562`).
+- **Correctif** : le handler IRQ12 teste le registre de statut `0x64` avant
+  de lire — bit 0 (OBF, une donnée est présente) et bit 5 (AUX, la donnée
+  vient de la souris). Requête parasite → rien à lire (l'EOI part dans
+  `handle_irq`). Même garde appliquée au handler clavier. Drain du tampon
+  ajouté dans `ps2::init()` avant le `unmask(12)` (hygiène).
+- **Ablation** : sans la garde OBF, le bbox redevient `512..623 / 384..412`
+  (décalé) ; avec elle, `512..603 / 384..442` (exact). Le correctif est donc
+  bien la cause, pas une coïncidence.
+- **Paquets tracés** (avec instrumentation temporaire, retirée ensuite) :
+  `raw=28,14,f6 → dx=20 dy=-10`, X 512→532→552→572→592, Y 384→394→404→414→424.
+  Plus aucun `0xFA` parasite en tête de flux.
+- Correctif d'`isr.s` au passage : la restructuration de `irq_common`
+  (branche `test %rax,%rax` / `jmp 2f`) était fausse — `handle_irq` renvoie
+  toujours `gpr_ptr` (non nul), les GPR n'étaient donc jamais restaurés
+  (#GP en `irq_common`). `isr.s` est revenu à la version HEAD, seule la
+  correction R3 est conservée (CS=0x33, SS=0x2b, DS=0x28, IF=1).
+- Tests : `make test` OK, `make test-uefi` OK (ISO + ESP), preuve J7-B2
+  reproductible (2 runs identiques).
+
+---
 # Journal de développement
 
 Une entrée de 5 lignes par itération : ce qui marche, ce qui reste, les

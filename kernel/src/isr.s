@@ -310,16 +310,17 @@ entry_ring3:
     # Préparer la transition R0→R3 : CS/SS sont poussés pour iretq,
     # mais les segments data (DS/ES/FS/GS) doivent aussi être valides
     # en R3, sinon le CPU peut lever un #GP (GDT/LDT, index 0).
-    movq $0x30, %rax           # USER_DS (DPL=3)
+    # J7-B2 : apres le swap GDT[5]/[6], USER_DS = 0x28 et USER_CS = 0x30.
+    movq $0x28, %rax           # USER_DS (DPL=3)
     movq %rax, %ds
     movq %rax, %es
     movq %rax, %fs
     movq %rax, %gs
 
-    pushq $0x33                      # User SS (0x30 | RPL=3)
+    pushq $0x2b                      # User SS (0x28 | RPL=3)
     pushq %rsi                        # User RSP (stack top)
-    pushq $0x0                        # User RFLAGS (IF=0)
-    pushq $0x2B                       # User CS (0x28 | RPL=3)
+    pushq $0x202                      # User RFLAGS (IF=1 — IRQ servis en R3)
+    pushq $0x33                       # User CS (0x30 | RPL=3)
     pushq %rdi                        # User RIP (entry point)
     iretq
 
@@ -331,10 +332,10 @@ entry_ring3:
  * `register_user_task` / `save_user_context` :
  *
  *   [rsp]     = user RIP
- *   [rsp+8]   = 0x2B (USER_CS | RPL3)
+ *   [rsp+8]   = 0x33 (USER_CS | RPL3 — J7-B2, cf. tss.rs)
  *   [rsp+16]  = 0x202 (RFLAGS, IF)
  *   [rsp+24]  = user RSP
- *   [rsp+32]  = 0x33 (USER_DS | RPL3)
+ *   [rsp+32]  = 0x2b (USER_DS | RPL3)
  *
  * Contrairement a irq_common, il n'y a PAS de `add $16, %rsp` : le
  * frame est deja au bon format pour iretq. C'est ce chemin qui permet
@@ -344,8 +345,8 @@ entry_ring3:
 
 .global resume_ring3
 resume_ring3:
-    # Les segments data doivent etre valides en R3.
-    movq $0x30, %rax
+    # Les segments data doivent etre valides en R3 (0x28 apres le swap).
+    movq $0x28, %rax
     movq %rax, %ds
     movq %rax, %es
     movq %rax, %fs

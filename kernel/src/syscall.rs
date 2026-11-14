@@ -58,17 +58,18 @@ const EFR_SCE: u64 = 1 << 0;
  * Sélecteurs pour MSR_STAR
  * ------------------------------------------------------------ */
 
-/// Code segment 64-bit (L=1) pour syscall — STAR[63:48].
+/// Base des sélecteurs SYSRET — STAR[63:48]. SYSRET ajoute 16 au CS et 8
+/// au SS, donc USER_CS=0x30 exige une base 0x20.
+const STAR_SYSRET_BASE: u64 = crate::tss::USER_CS as u64 - 0x10;
+/// Code segment 64-bit (L=1) pour syscall — STAR[47:32].
 /// Utilise KERNEL_CS64 (0x38) et non KERNEL_CS (0x08) : le noyau ne peut
 /// pas faire de far-jump pour recharger CS, donc 0x08 garde L=0 (hérité du
 /// bootloader). Mais `syscall` entre en R0 via ce sélecteur → il faut L=1
 /// pour que le handler exécute en 64-bit mode.
 const STAR_KERNEL_CS: u64 = crate::tss::KERNEL_CS64 as u64;
-/// Kernel SS (0x10) → STAR[47:32], chargé par `syscall`.
-const STAR_KERNEL_SS: u64 = crate::tss::KERNEL_DS as u64;
-/// User CS (0x28) → STAR[31:16], chargé par `sysret`.
+/// USER_CS source value for the low STAR field (QEMU compatibility).
 const STAR_USER_CS: u64 = crate::tss::USER_CS as u64;
-/// User SS (0x30) → STAR[15:0], chargé par `sysret`.
+/// USER_DS source value for the low STAR field (QEMU compatibility).
 const STAR_USER_SS: u64 = crate::tss::USER_DS as u64;
 
 /// RFLAGS masqués par `syscall` : IF (bit 9) + TF (bit 8).
@@ -429,10 +430,10 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
     let rsp = stack_top - 40;
     let frame = rsp as *mut u64;
     core::ptr::write_volatile(frame.add(0), user_rip);   // rip
-    core::ptr::write_volatile(frame.add(1), 0x2B);       // cs = USER_CS|RPL3
+    core::ptr::write_volatile(frame.add(1), 0x33);       // cs = USER_CS|RPL3
     core::ptr::write_volatile(frame.add(2), 0x202);      // rflags = IF
     core::ptr::write_volatile(frame.add(3), user_rsp);   // rsp
-    core::ptr::write_volatile(frame.add(4), 0x33);       // ss = USER_DS|RPL3
+    core::ptr::write_volatile(frame.add(4), 0x2b);       // ss = USER_DS|RPL3
 
     task.saved_rsp = rsp;
     task.is_user = true;
@@ -452,10 +453,10 @@ pub unsafe fn register_user_task(task_id: usize, user_rip: u64, user_rsp: u64) {
     let rsp = stack_top - 40;
     let frame = rsp as *mut u64;
     core::ptr::write_volatile(frame.add(0), user_rip);   // rip
-    core::ptr::write_volatile(frame.add(1), 0x2B);       // cs = USER_CS|RPL3
+    core::ptr::write_volatile(frame.add(1), 0x33);       // cs = USER_CS|RPL3
     core::ptr::write_volatile(frame.add(2), 0x202);      // rflags = IF
     core::ptr::write_volatile(frame.add(3), user_rsp);   // rsp
-    core::ptr::write_volatile(frame.add(4), 0x33);       // ss = USER_DS|RPL3
+    core::ptr::write_volatile(frame.add(4), 0x2b);       // ss = USER_DS|RPL3
 
     task.saved_rsp = rsp;
     task.priority = 1;
@@ -789,9 +790,10 @@ pub unsafe fn init() {
     // IA32_EFER : activer SCE (bit 0) — BEFORE les autres MSRs.
     wrmsr(MSR_EFER, efer | EFR_SCE);
 
-    // IA32_STAR : [63:48]=kernel SS, [47:32]=kernel CS,
-    //             [31:16]=user CS (SYSRET +2), [15:0]=user SS
-    let star: u64 = (STAR_KERNEL_SS << 48)
+    // IA32_STAR : la base de SYSRET est dans [63:48] (CS=base+16,
+    // SS=base+8). Les champs bas sont conservés pour compatibilité avec
+    // l'implémentation SYSCALL de QEMU utilisée par le projet.
+    let star: u64 = (STAR_SYSRET_BASE << 48)
         | (STAR_KERNEL_CS << 32)
         | (STAR_USER_CS << 16)
         | (STAR_USER_SS);

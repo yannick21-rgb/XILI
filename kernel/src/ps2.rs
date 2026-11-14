@@ -45,6 +45,12 @@ fn flush_output() {
 }
 
 pub unsafe fn mouse_byte(b: u8) {
+    // Synchronisation : le 1er octet d'un paquet PS/2 a toujours le
+    // bit 3 (0x08) à 1. Un octet parasite décalerait durablement le
+    // regroupement en 3 et fausserait dx/dy (paquet lu à l'envers).
+    if MOUSE_IDX == 0 && (b & 0x08) == 0 {
+        return;
+    }
     MOUSE_BUF[MOUSE_IDX] = b;
     MOUSE_IDX += 1;
     if MOUSE_IDX < 3 {
@@ -146,6 +152,26 @@ pub unsafe fn init() -> (bool, bool) {
         outb(0x60, 0xF4);
         wait_output_full();
         let _ack = inb(0x60);
+
+        // Drain du tampon de sortie AVANT de démasquer IRQ12.
+        //
+        // L'ACK 0xFA ci-dessus a fait armer la demande IRQ12 du 8259 (le
+        // PIC enregistre le front montant même masqué). Le `unmask` qui
+        // suit livre donc cette demande alors que le tampon de sortie est
+        // vide : le handler lirait alors la DERNIÈRE valeur lue (0xFA),
+        // un octet parasite qui décalerait le regroupement des paquets
+        // souris en 3 (dx/dy faux).
+        //
+        // Le handler IRQ12 teste aussi OBF/AUX avant de lire (voir irq.rs) :
+        // c'est la barrière qui rend l'octet parasite IMPOSSIBLE, le drain
+        // n'est ici qu'une hygiène supplémentaire.
+        loop {
+            let st = inb(0x64);
+            if st & 0x01 == 0 {
+                break;
+            }
+            let _ = inb(0x60);
+        }
 
         // Démasquer IRQ12 (+ cascade).
         crate::pic::unmask(12);

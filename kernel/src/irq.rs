@@ -106,6 +106,12 @@ fn keyboard_buffer_push(sc: u8) {
 /// Lit le scancode sur le port 0x60 et le stocke dans le buffer
 /// circulaire pour lecture par l'espace utilisateur.
 fn handle_keyboard() {
+    // Même garde que handle_mouse : ne jamais lire le tampon de sortie si
+    // le 8042 n'y a pas de donnée (IRQ parasite → octet périmé).
+    let st = inb(0x64);
+    if st & 0x01 == 0 || st & 0x20 != 0 {
+        return;
+    }
     let sc = inb(0x60);
     keyboard_buffer_push(sc);
     unsafe {
@@ -116,6 +122,23 @@ fn handle_keyboard() {
 
 /// Handler souris (IRQ 12, vecteur 44).
 fn handle_mouse() {
+    // IRQ12 peut être une requête « parasite » : le 8259 arme sa demande
+    // (bit IRR) quand l'ACK 0xFA de la souris est mis en file — IRQ12 est
+    // encore masqué à ce moment (voir `ps2::init`). Le `unmask` qui suit
+    // livre alors cette demande alors que le tampon de sortie du 8042 est
+    // VIDE : lire 0x60 renverrait alors la dernière valeur lue (périmée =
+    // 0xFA), un octet parasite qui décale le regroupement des paquets
+    // souris en 3 et fausse dx/dy.
+    //
+    // Correctif : on teste le registre de statut 0x64 avant de lire.
+    //   bit 0 (0x01) = OBF  : une donnée est présente dans le tampon
+    //   bit 5 (0x20) = AUX  : la donnée provient de la souris
+    // Si OBF est vide : requête parasite, rien à lire (l'EOI part dans
+    // handle_irq). Si AUX est absent : l'octet appartient au clavier.
+    let st = inb(0x64);
+    if st & 0x01 == 0 || st & 0x20 == 0 {
+        return;
+    }
     let b = inb(0x60);
     unsafe { crate::ps2::mouse_byte(b); }
 }
@@ -167,7 +190,14 @@ pub extern "C" fn handle_irq(gpr_ptr: u64) -> u64 {
     // handle_irq retourne le GPR ptr de la tâche suivante — irq_common
     // le charge, pop les GPRs, et iretq, restaurant le contexte suivant.
     // Pour les autres IRQ, on renvoie gpr_ptr (pas de switch).
-    if f.vector == 32 {
+    //
+    // J7-B2 : en anneau 3 (IF=1 depuis entry_ring3), on ne planifie PAS.
+    // Les tâches userland restent coopératives (reprise via syscall) :
+    // schedule() ne connaît pas le format du contexte R3 (bloc GPR vs
+    // frame iretq) et une bascule ici laisserait le shell suspendu sans
+    // reprise. Les IRQ (timer/clavier/souris) sont servies en R3, mais
+    // sans préemption.
+    if f.vector == 32 && (f.cs & 3) != 3 {
         return unsafe { crate::task::schedule(gpr_ptr) };
     }
 

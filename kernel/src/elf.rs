@@ -1,3 +1,4 @@
+static mut DYN_BASE: u64 = 0x0000_0400_0000;
 /* ============================================================
  * elf.rs — chargeur ELF64 pour exécutables userland (J3.3/J3.4)
  * ============================================================ */
@@ -40,12 +41,35 @@ pub struct Elf64Phdr {
     pub p_memsz: u64,
     pub p_align: u64,
 }
+#[repr(C)]
+pub struct Elf64Shdr {
+    pub sh_name: u32,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub sh_addr: u64,
+    pub sh_offset: u64,
+    pub sh_size: u64,
+    pub sh_link: u32,
+    pub sh_info: u32,
+    pub sh_addralign: u64,
+    pub sh_entsize: u64,
+}
+
+#[repr(C)]
+pub struct Elf64Rela {
+    pub r_offset: u64,
+    pub r_info: u64,
+    pub r_addend: i64,
+}
+
 
 /* ------------------------------------------------------------
  * Constantes ELF.
  * ------------------------------------------------------------ */
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ET_DYN: u16 = 3;
+const ET_EXEC: u16 = 2;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EM_X86_64: u16 = 62;
@@ -66,6 +90,7 @@ const AT_PHNUM: u64 = 5;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
 const AT_PAGESZ: u64 = 17;
+const AT_RANDOM: u64 = 25;
 
 /* ------------------------------------------------------------
  * Informations sur le binaire chargé.
@@ -76,7 +101,6 @@ pub struct ElfInfo {
     pub phdr_vaddr: u64,
     pub phnum: u16,
     /// Adresse virtuelle de l'interpréteur (ld-musl), 0 si absent.
-    pub interp: u64,
     /// Adresse virtuelle du premier segment LOAD (base de l'image).
     pub load_base: u64,
     /// Nom de l'interpréteur (chemin NUL-terminé dans le fichier).
@@ -108,6 +132,78 @@ unsafe fn parse_phdr(data: &[u8], off: usize) -> Option<Elf64Phdr> {
  * Chargeur ELF64.
  * ------------------------------------------------------------ */
 
+unsafe fn apply_relocations(data: &[u8], load_base: u64) {
+    // Parse les sections pour trouver .rela.dyn et .relr.dyn.
+    let ehdr = &*(data.as_ptr() as *const Elf64Ehdr);
+    let shoff = ehdr.e_shoff as usize;
+    let shnum = ehdr.e_shnum as usize;
+    let shentsize = ehdr.e_shentsize as usize;
+    if shoff == 0 || shnum == 0 { return; }
+    let shstrndx = ehdr.e_shstrndx as usize;
+    // string table section
+    let strtab_hdr_off = shoff + shstrndx * shentsize;
+    let strtab_hdr = &*(data.as_ptr().add(strtab_hdr_off) as *const Elf64Shdr);
+    let strtab = data.as_ptr().add(strtab_hdr.sh_offset as usize);
+
+    for i in 0..shnum {
+        let shdr_off = shoff + i * shentsize;
+        let shdr = &*(data.as_ptr().add(shdr_off) as *const Elf64Shdr);
+        if shdr.sh_name == 0 { continue; }
+        // nom de la section
+        let name_ptr = strtab.add(shdr.sh_name as usize);
+        let mut name_len = 0usize;
+        loop {
+            let b = core::ptr::read_volatile(name_ptr.add(name_len));
+            if b == 0 { break; }
+            name_len += 1;
+        }
+        let name = core::str::from_utf8(core::slice::from_raw_parts(name_ptr, name_len)).unwrap_or("");
+
+        if name == ".rela.dyn" {
+            let rela_off = shdr.sh_offset as usize;
+            let rela_size = shdr.sh_size as usize;
+            let ent_size = shdr.sh_entsize as usize;
+            if ent_size == 0 { continue; }
+            let count = rela_size / ent_size;
+            for j in 0..count {
+                let rela = &*(data.as_ptr().add(rela_off + j * ent_size) as *const Elf64Rela);
+                let r_type = (rela.r_info & 0xFFFFFFFF) as u32;
+                if r_type == 8 { // R_X86_64_RELATIVE
+                    let addr = load_base + rela.r_offset;
+                    let val = load_base as i64 + rela.r_addend;
+                    unsafe { *(addr as *mut i64) = val; }
+                }
+            }
+        } else if false && name == ".relr.dyn" {
+            let relr_off = shdr.sh_offset as usize;
+            let relr_size = shdr.sh_size as usize;
+            let count = relr_size / 8;
+            let mut base: u64 = 0;
+            for j in 0..count {
+                let entry = *(data.as_ptr().add(relr_off + j * 8) as *const u64);
+                if (entry & 1) == 0 {
+                    base = load_base + entry;
+                    // appliquer la relocation à base
+                    let val = load_base as i64;
+                    unsafe { *(base as *mut i64) = val; }
+                    base += 8;
+                } else {
+                    let mut b = base;
+                    let mut e = entry >> 1;
+                    while e != 0 {
+                        if (e & 1) != 0 {
+                            unsafe { *(b as *mut i64) = load_base as i64; }
+                        }
+                        b += 8;
+                        e >>= 1;
+                    }
+                    base += 63 * 8; // 63 bits par entrée
+                }
+            }
+        }
+    }
+}
+
 pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
     if data.len() < core::mem::size_of::<Elf64Ehdr>() {
         return None;
@@ -131,6 +227,9 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
         console::print(format_args!("load_elf: FAIL bad machine={}\n", ehdr.e_machine));
         return None;
     }
+    if ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN {
+        return None;
+    }
     if ehdr.e_phentsize as usize != size_of::<Elf64Phdr>() {
         return None;
     }
@@ -139,8 +238,14 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
     let phnum = ehdr.e_phnum;
 
     let mut phdr_vaddr: u64 = 0;
-    let mut interp: u64 = 0;
+    let is_dyn = ehdr.e_type == ET_DYN;
     let mut load_base: u64 = 0;
+    if is_dyn {
+        unsafe {
+            load_base = DYN_BASE;
+            DYN_BASE += 0x0100_0000;
+        }
+    }
     let mut interp_name: [u8; 128] = [0; 128];
     let mut interp_name_len: usize = 0;
 
@@ -151,7 +256,10 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
 
         match phdr.p_type {
             PT_PHDR => {
-                phdr_vaddr = phdr.p_vaddr;
+                // En ET_DYN, les headers sont mappés à load_base + p_vaddr.
+                // Sans cela, AT_PHDR pointe sur la table avant son chargement.
+                phdr_vaddr =
+                    if is_dyn { load_base + phdr.p_vaddr } else { phdr.p_vaddr };
             }
             PT_INTERP => {
                 // Le nom est une chaîne NUL-terminée dans le fichier.
@@ -167,11 +275,25 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
                 interp_name_len = n;
             }
             PT_LOAD => {
-                if load_base == 0 {
+                if load_base == 0 && !is_dyn {
                     load_base = phdr.p_vaddr;
                 }
             }
             _ => {}
+        }
+    }
+
+    // Calculer phdr_vaddr si PT_PHDR absent.
+    if phdr_vaddr == 0 {
+        // Trouver le premier PT_LOAD.
+        for i in 0..phnum as usize {
+            let off = phoff + i * size_of::<Elf64Phdr>();
+            let phdr = parse_phdr(data, off)?;
+            if phdr.p_type == 1 { // PT_LOAD
+                let base = if is_dyn { load_base } else { 0 };
+                phdr_vaddr = base + phdr.p_vaddr + (ehdr.e_phoff - phdr.p_offset);
+                break;
+            }
         }
     }
 
@@ -195,73 +317,48 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
                     page_flags |= crate::mm::paging::NOEXEC;
                 }
 
-                let seg_vaddr = phdr.p_vaddr;
+                let seg_vaddr = if is_dyn { load_base + phdr.p_vaddr } else { phdr.p_vaddr };
                 let seg_offset = phdr.p_offset as usize;
                 let filesz = phdr.p_filesz as usize;
                 let memsz = phdr.p_memsz as usize;
-                let page_offset_in_seg = (seg_vaddr & 0xFFF) as usize;
-                let total_size = memsz + page_offset_in_seg;
-                let num_pages = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
+                if filesz > memsz
+                    || seg_offset.checked_add(filesz).map_or(true, |end| end > data.len())
+                    || seg_vaddr.checked_add(memsz as u64).is_none()
+                {
+                    return None;
+                }
+                let page_base = seg_vaddr & !((PAGE_SIZE as u64) - 1);
+                let page_offset_in_seg = (seg_vaddr - page_base) as usize;
+                let total_size = memsz.checked_add(page_offset_in_seg)?;
+                let num_pages = total_size.checked_add(PAGE_SIZE - 1)? / PAGE_SIZE;
 
                 for page_idx in 0..num_pages {
-                    let page_vaddr =
-                        seg_vaddr + page_idx as u64 * PAGE_SIZE as u64;
+                    let page_vaddr = page_base + page_idx as u64 * PAGE_SIZE as u64;
 
                     let paddr = crate::mm::phys::alloc_page()
                         .expect("ELF: OOM") as u64;
 
-                    crate::mm::paging::map_page(page_vaddr, paddr, page_flags);
-
-                    let file_page_off =
-                        seg_offset + page_idx * PAGE_SIZE;
-
-                    if file_page_off < data.len()
-                        && file_page_off < seg_offset + filesz
-                    {
-                        let copy_end = core::cmp::min(
-                            file_page_off + PAGE_SIZE,
-                            core::cmp::min(seg_offset + filesz, data.len()),
+                    // Les octets hors du segment et le BSS commencent à zéro.
+                    unsafe {
+                        core::ptr::write_bytes(
+                            (paddr + crate::mm::paging::HIGHER_HALF) as *mut u8,
+                            0,
+                            PAGE_SIZE,
                         );
-                        let copy_size = copy_end - file_page_off;
-                        unsafe {
-                            let src = data.as_ptr().add(file_page_off);
-                            let dst = page_vaddr as *mut u8;
-                            core::ptr::copy_nonoverlapping(src, dst, copy_size);
-                        }
                     }
+                    crate::mm::paging::map_page(page_vaddr, paddr, page_flags);
+                }
 
-                    // BSS : la zone [seg_vaddr + filesz, seg_vaddr + memsz)
-                    // bornée à la page en cours.
-                    //
-                    // Correctif (bug J7) : l'ancien calcul
-                    //   bss_start = page_vaddr + (filesz - page_idx*PAGE)
-                    //   bss_len   = PAGE_SIZE - bss_offset
-                    // produisait un dépassement quand `page_vaddr` n'est pas
-                    // aligné (p_vaddr = 0x403010) : l'écriture allait jusqu'à
-                    // 0x404010, c'est-à-dire dans la page physique voisine —
-                    // qui, après le split de la grande page de 2 Mio, est la
-                    // TABLE DE PAGES (phys 0x404000). pt[0]/pt[1] étaient
-                    // zéroés, l'entrée du shell (0x401000) disparaissait →
-                    // #PF en R3 → #DF → triple fault.
-                    if memsz > filesz {
-                        let page_start =
-                            page_vaddr & !((PAGE_SIZE as u64) - 1);
-                        let page_end = page_start + PAGE_SIZE as u64;
-                        let zero_from = core::cmp::max(
-                            seg_vaddr as u64 + filesz as u64,
-                            page_start,
+                // Copier exactement p_filesz octets à p_vaddr. Le BSS a déjà
+                // été initialisé à zéro avec les pages, y compris les segments
+                // dont p_vaddr n'est pas aligné sur une page.
+                if filesz != 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(seg_offset),
+                            seg_vaddr as *mut u8,
+                            filesz,
                         );
-                        let zero_to = core::cmp::min(
-                            seg_vaddr as u64 + memsz as u64,
-                            page_end,
-                        );
-                        if zero_to > zero_from {
-                            core::ptr::write_bytes(
-                                zero_from as *mut u8,
-                                0,
-                                (zero_to - zero_from) as usize,
-                            );
-                        }
                     }
                 }
             }
@@ -271,11 +368,14 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
         }
     }
 
+    if is_dyn {
+        apply_relocations(data, load_base);
+    }
+
     Some(ElfInfo {
-        entry: ehdr.e_entry,
+        entry: if is_dyn { load_base + ehdr.e_entry } else { ehdr.e_entry },
         phdr_vaddr,
         phnum,
-        interp,
         load_base,
         interp_name,
         interp_name_len,
@@ -288,59 +388,94 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
 
 pub unsafe fn build_stack(
     stack_base_vaddr: u64,
-    _num_pages: usize,
+    num_pages: usize,
     name: &str,
+    elf: &ElfInfo,
+    interp_base: u64,
+) -> u64 {
+    build_stack_with_args(stack_base_vaddr, num_pages, &[name], elf, interp_base)
+}
+
+/// Construit la pile Linux initiale avec les arguments fournis.
+/// Les chaînes argv sont copiées dans la pile et terminées par NUL.
+pub unsafe fn build_stack_with_args(
+    stack_base_vaddr: u64,
+    _num_pages: usize,
+    args: &[&str],
     elf: &ElfInfo,
     interp_base: u64,
 ) -> u64 {
     const ARG_MAX: usize = 32;
 
-    let argc: usize = 1;
+    let argc = args.len().min(ARG_MAX);
     let mut argv: [u64; ARG_MAX] = [0; ARG_MAX];
-    let envp: [u64; ARG_MAX] = [0; ARG_MAX];
     let envc: usize = 0;
     let mut auxv: [AuxvEntry; 16] = [AuxvEntry { a_type: 0, a_val: 0 }; 16];
-    let mut aux_idx: usize = 0;
+    let aux_count: usize = 7; // + AT_RANDOM
 
-    argv[0] = stack_base_vaddr - 8 * (name.len() + 1) as u64;
+    auxv[0] = AuxvEntry { a_type: AT_PHDR, a_val: elf.phdr_vaddr };
+    auxv[1] = AuxvEntry { a_type: AT_PHENT, a_val: size_of::<Elf64Phdr>() as u64 };
+    auxv[2] = AuxvEntry { a_type: AT_PHNUM, a_val: elf.phnum as u64 };
+    auxv[3] = AuxvEntry { a_type: AT_BASE, a_val: interp_base };
+    auxv[4] = AuxvEntry { a_type: AT_PAGESZ, a_val: PAGE_SIZE as u64 };
+    auxv[5] = AuxvEntry { a_type: AT_ENTRY, a_val: elf.entry };
+    let strings_size: usize = args[..argc].iter().map(|arg| arg.len() + 1).sum();
+    let args_size = 8 + (argc + 1) * 8 + (envc + 1) * 8 + (aux_count + 1) * 16;
+    let stack_top = (stack_base_vaddr - args_size as u64 - strings_size as u64 - 16) & !0xF;
+    let random_addr = stack_top + args_size as u64 + strings_size as u64;
+    auxv[6] = AuxvEntry { a_type: AT_RANDOM, a_val: random_addr };
 
-    auxv[aux_idx] = AuxvEntry { a_type: AT_PHDR, a_val: elf.phdr_vaddr };
-    aux_idx += 1;
-    auxv[aux_idx] = AuxvEntry { a_type: AT_PHENT, a_val: size_of::<Elf64Phdr>() as u64 };
-    aux_idx += 1;
-    auxv[aux_idx] = AuxvEntry { a_type: AT_PHNUM, a_val: elf.phnum as u64 };
-    aux_idx += 1;
-    // AT_BASE : adresse de l'interpréteur (0 si binaire statique).
-    auxv[aux_idx] = AuxvEntry { a_type: AT_BASE, a_val: interp_base };
-    aux_idx += 1;
-    auxv[aux_idx] = AuxvEntry { a_type: AT_PAGESZ, a_val: PAGE_SIZE as u64 };
-    aux_idx += 1;
-    auxv[aux_idx] = AuxvEntry { a_type: AT_ENTRY, a_val: elf.entry };
-    aux_idx += 1;
-    auxv[aux_idx] = AuxvEntry { a_type: AT_NULL, a_val: 0 };
-    aux_idx += 1;
-
-    let name_bytes = name.as_bytes();
-    let name_dst = argv[0] as *mut u8;
-    core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), name_dst, name_bytes.len());
-    *name_dst.add(name_bytes.len()) = 0;
-
-    let mut total_size: usize = 8; // argc
-    total_size += argc.saturating_mul(8); // argv : argc pointeurs (+ NULL final)
-    for _i in 0..envc { total_size += 32; }
-    for _i in 0..aux_idx { total_size += 16; }
-
-    let stack_top = (stack_base_vaddr - total_size as u64) & !0xF;
-
-    let sp = stack_top as *mut u64;
-    *sp = argc as u64;
-    let mut sp = sp.add(1);
-
+    // 1) En-tête de la pile (depuis le haut vers le bas) :
+    //    [stack_top]            argc
+    //    [stack_top+8]          argv[0] -> chaine programme
+    //    [stack_top+16]         argv[1] = NULL
+    //    [stack_top+24]         envp[0] = NULL
+    //    [stack_top+32..]       auxv[0..aux_idx]  + AT_NULL final
+    //    [après la table]       chaînes argv (pile croissante en adresse)
+    // TAILLE EXACTE du contenu de la pile (en octets) :
+    //   argc (1 mot) +
+    //   argv (argc pointeurs + NULL final) +
+    //   envp (envc pointeurs + NULL final) +
+    //   auxv (aux_count entries + paire AT_NULL)
+    // Les chaînes sont placées au-dessus de la table initiale afin que la
+    // croissance normale de la pile vers le bas ne les écrase pas.
+    // Ecriture des arguments (argc, argv, envp, auxv) du haut vers le bas.
+    let mut sp = stack_top as *mut u64;
+    *sp = argc as u64; sp = sp.add(1);
     for i in 0..argc { *sp = argv[i]; sp = sp.add(1); }
-    *sp = 0; sp = sp.add(1);
-    for i in 0..envc { *sp = envp[i]; sp = sp.add(1); }
-    *sp = 0; sp = sp.add(1);
-    for i in 0..aux_idx { *sp = auxv[i].a_type; sp = sp.add(1); *sp = auxv[i].a_val; sp = sp.add(1); }
+    *sp = 0; sp = sp.add(1); // argv[1] = NULL (envc = 0)
+    for _i in 0..envc { *sp = 0; sp = sp.add(1); }
+    *sp = 0; sp = sp.add(1); // envp terminateur
+    for i in 0..aux_count {
+        *sp = auxv[i].a_type; sp = sp.add(1);
+        *sp = auxv[i].a_val; sp = sp.add(1);
+    }
+    *sp = AT_NULL; sp = sp.add(1);
+    *sp = 0; // valeur du terminateur AT_NULL
 
+    // 2) Placer les chaînes après le tableau, vers les adresses hautes.
+    let mut string_addr = stack_top + args_size as u64;
+    for (i, arg) in args[..argc].iter().enumerate() {
+        argv[i] = string_addr;
+        let dst = string_addr as *mut u8;
+        core::ptr::copy_nonoverlapping(arg.as_bytes().as_ptr(), dst, arg.len());
+        *dst.add(arg.len()) = 0;
+        string_addr += (arg.len() + 1) as u64;
+    }
+    let (ticks_low, ticks_high): (u32, u32);
+    core::arch::asm!("rdtsc", out("eax") ticks_low, out("edx") ticks_high, options(nomem, nostack, preserves_flags));
+    let seed = ((ticks_high as u64) << 32) | ticks_low as u64;
+    let random = random_addr as *mut u64;
+    *random = seed ^ elf.entry.rotate_left(17);
+    *random.add(1) = seed.rotate_left(29) ^ stack_base_vaddr;
+    let argv_dst = (stack_top + 8) as *mut u64;
+    for i in 0..argc {
+        *argv_dst.add(i) = argv[i];
+    }
+
+    console::print(format_args!(
+        "J4.4 build_stack stack_base={:#x} name={:?} phdr={:#x} phnum={} entry={:#x} stack_top={:#x}\n",
+        stack_base_vaddr, args.first().copied().unwrap_or(""), elf.phdr_vaddr, elf.phnum, elf.entry, stack_top
+    ));
     stack_top
 }

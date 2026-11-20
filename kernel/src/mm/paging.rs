@@ -37,6 +37,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use crate::console;
 
+/// Base physique du noyau : GRUB charge l'image à 1 Mio.
 /// Taille d'une page ordinaire.
 pub const PAGE_SIZE: usize = 4096;
 /// Taille d'une grande page (descripteur PD avec le bit Huge).
@@ -84,16 +85,12 @@ const FLAG_MASK: u64 = 0x8000_0000_0000_01FF;
 /// Nombre de descripteurs par table.
 pub const ENTRIES: usize = 512;
 
-/// Drapeaux d'une page du noyau : présent, inscriptible, globale,
-/// **user-accessible** (U bit à 1).
-///
-/// Le bit U/S (user/supervisor) est mis a 1 car le test J3.2 entre en
-/// anneau 3 : le code utilisateur (ring3_test_func) et la pile doivent
-/// être accessibles depuis le CPL 3. Dans un vrai noyau, seules les
-/// pages partagées avec l'utilisateur porteraient ce bit.
+/// Bit U/S des mappings explicitement destinés au code ring 3.
 pub const USER: u64 = 1 << 2;
-const KERNEL_PAGE: u64 = PRESENT | WRITABLE | USER;
-const IDENTITY_PAGE: u64 = PRESENT | WRITABLE | USER;
+const KERNEL_PAGE: u64 = PRESENT | WRITABLE;
+// Les pages du noyau accessibles par identity map doivent rester
+// supervisor-only. Les pages userland sont mappées explicitement avec USER.
+const IDENTITY_PAGE: u64 = PRESENT | WRITABLE;
 
 /// Drapeaux d'un descripteur de table (PML4E, PDPTE, PDE vers une PT).
 ///
@@ -154,6 +151,16 @@ impl Entry {
     /// Le matériel peut-il utiliser ce descripteur ?
     pub const fn is_present(self) -> bool {
         self.0 & PRESENT != 0
+    }
+
+    /// L'entrée autorise-t-elle l'accès depuis l'anneau 3 ?
+    pub const fn is_user(self) -> bool {
+        self.0 & USER != 0
+    }
+
+    /// L'entrée autorise-t-elle l'écriture ?
+    pub const fn is_writable(self) -> bool {
+        self.0 & WRITABLE != 0
     }
 
     /// Grande page (bit Huge) : uniquement pertinent en PD.
@@ -427,22 +434,25 @@ pub fn build() -> KernelTables {
         );
 
         // --- higher-half : 0xFFFFFFFF80000000 .. +1 Gio ---
-        // PML4[511] : les 256 slots hauts de la table sont réservés au
-        // noyau, et cette adresse occupe le dernier.
-        for i in 0..ENTRIES {
-            pd_high.set(
-                i,
-                Entry::new((i as u64) * PAGE_2M as u64, KERNEL_PAGE | HUGE),
-            );
-        }
-        pdpt_high.set(
-            pdpt_index(HIGHER_HALF),
-            Entry::new(phys(core::ptr::addr_of!(PD_HIGH)), LINK),
-        );
-        pml4.set(
-            pml4_index(HIGHER_HALF),
-            Entry::new(phys(core::ptr::addr_of!(PDPT_HIGH)), LINK),
-        );
+// PML4[511] : les 256 slots hauts de la table sont réservés au noyau.
+//
+// Les entrées de pd_high sont des adresses PHYSIQUES.
+// Le noyau est lié en higher-half : son code virtuel est HIGHER_HALF+offs.
+// Le mapping : slot i de pd_high mappe HIGHER_HALF + i*PAGE_2M vers la page
+// physique i*PAGE_2M. Le noyau virtuel commence à HIGHER_HALF+0x100000 :
+// cette adresse retombe donc sur 1 Mio sans décaler le mapping deux fois.
+for i in 0..ENTRIES {
+    let phys_addr = (i as u64) * PAGE_2M as u64;
+    pd_high.set(i, Entry::new(phys_addr, KERNEL_PAGE | HUGE));
+}
+pdpt_high.set(
+    pdpt_index(HIGHER_HALF),
+    Entry::new(phys(core::ptr::addr_of!(PD_HIGH)), LINK),
+);
+pml4.set(
+    pml4_index(HIGHER_HALF),
+    Entry::new(phys(core::ptr::addr_of!(PDPT_HIGH)), LINK),
+);
 
         // --- page de test 4 Kio ---
         // Chaque niveau est indexé depuis SCRATCH_VADDR : la chaîne
@@ -617,13 +627,16 @@ pub unsafe fn translate(vaddr: u64) -> Option<u64> {
         return None;
     }
 
-    let pdpt = &*(e.addr() as *const PageTable);
+    // Les VA basses ne sont plus une identité physique après le chargement
+    // d'un ELF : un processus peut remplacer, par exemple, VA 0x405000.
+    // Toujours parcourir les tables via leur alias higher-half stable.
+    let pdpt = &*((e.addr() + HIGHER_HALF) as *const PageTable);
     let e = pdpt.entry(pdpt_index(vaddr));
     if !e.is_present() {
         return None;
     }
 
-    let pd = &*(e.addr() as *const PageTable);
+    let pd = &*((e.addr() + HIGHER_HALF) as *const PageTable);
     let e = pd.entry(pd_index(vaddr));
     if !e.is_present() {
         return None;
@@ -632,12 +645,31 @@ pub unsafe fn translate(vaddr: u64) -> Option<u64> {
         return Some(e.addr() + (vaddr & 0x1F_FFFF));
     }
 
-    let pt = &*(e.addr() as *const PageTable);
+    let pt = &*((e.addr() + HIGHER_HALF) as *const PageTable);
     let e = pt.entry(pt_index(vaddr));
     if !e.is_present() {
         return None;
     }
     Some(e.addr() + (vaddr & 0xFFF))
+}
+
+/// Vérifie qu'une adresse est mappée et accessible depuis ring 3.
+/// Les permissions U/S sont cumulatives : chaque niveau doit l'autoriser.
+pub unsafe fn user_accessible(vaddr: u64, write: bool) -> bool {
+    let pml4 = &*core::ptr::addr_of!(PML4);
+    let e1 = pml4.entry(pml4_index(vaddr));
+    if !e1.is_present() || !e1.is_user() || (write && !e1.is_writable()) { return false; }
+    let pdpt = &*((e1.addr() + HIGHER_HALF) as *const PageTable);
+    let e2 = pdpt.entry(pdpt_index(vaddr));
+    if !e2.is_present() || !e2.is_user() || (write && !e2.is_writable()) { return false; }
+    if e2.is_huge() { return true; }
+    let pd = &*((e2.addr() + HIGHER_HALF) as *const PageTable);
+    let e3 = pd.entry(pd_index(vaddr));
+    if !e3.is_present() || !e3.is_user() || (write && !e3.is_writable()) { return false; }
+    if e3.is_huge() { return true; }
+    let pt = &*((e3.addr() + HIGHER_HALF) as *const PageTable);
+    let e4 = pt.entry(pt_index(vaddr));
+    e4.is_present() && e4.is_user() && (!write || e4.is_writable())
 }
 
 /// Supprime le mapping d'une page 4 Kio à `vaddr`.
@@ -656,17 +688,17 @@ pub unsafe fn unmap_page(vaddr: u64) {
     if !pml4e.is_present() {
         return;
     }
-    let pdpt = &mut *(pml4e.addr() as *mut PageTable);
+    let pdpt = &mut *((pml4e.addr() + HIGHER_HALF) as *mut PageTable);
     let pdpte = pdpt.entry(pdpt_index(vaddr));
     if !pdpte.is_present() {
         return;
     }
-    let pd = &mut *(pdpte.addr() as *mut PageTable);
+    let pd = &mut *((pdpte.addr() + HIGHER_HALF) as *mut PageTable);
     let pde = pd.entry(pd_index(vaddr));
     if !pde.is_present() || pde.is_huge() {
         return;
     }
-    let pt = &mut *(pde.addr() as *mut PageTable);
+    let pt = &mut *((pde.addr() + HIGHER_HALF) as *mut PageTable);
     pt.set(pt_index(vaddr), Entry::empty());
 
     core::arch::asm!(
@@ -697,47 +729,56 @@ pub unsafe fn map_page(vaddr: u64, paddr: u64, flags: u64) {
     // --- PML4 → PDPT ---
     let pml4e = pml4.entry(pml4_index(vaddr));
     let pdpt = if pml4e.is_present() {
-        pml4e.addr() as *mut PageTable
+        // PDPT déjà alloué : adresse virtuelle higher-half = phys + HIGHER_HALF
+        (pml4e.addr() + HIGHER_HALF) as *mut PageTable
     } else {
         let page = crate::mm::phys::alloc_page()
             .expect("map_page: OOM PDPT") as u64;
-        core::ptr::write_bytes(page as *mut u8, 0, PAGE_SIZE);
+        core::ptr::write_bytes((page + HIGHER_HALF) as *mut u8, 0, PAGE_SIZE);
         pml4.set(pml4_index(vaddr), Entry::new(page, LINK));
-        page as *mut PageTable
+        (page + HIGHER_HALF) as *mut PageTable
     };
     let pdpt = &mut *pdpt;
 
     // --- PDPT → PD ---
     let pdpte = pdpt.entry(pdpt_index(vaddr));
-    let pd = if pdpte.is_present() && !pdpte.is_huge() {
-        pdpte.addr() as *mut PageTable
+    let pd;
+    if pdpte.is_present() && !pdpte.is_huge() {
+        // PD déjà alloué : adresse virtuelle higher-half = phys + HIGHER_HALF
+        let pd_raw = (pdpte.addr() + HIGHER_HALF) as *mut PageTable;
+        pd = unsafe { &mut *pd_raw };
     } else if pdpte.is_present() && pdpte.is_huge() {
-        // Une grande page au niveau PDPT est invalide sur x86-64.
-        unreachable!("PDPT entry should not have HUGE bit set");
+        // Grande page au niveau PDPT (identity map). On ne la divise pas ;
+        // on considère la page déjà mappée.
+        return;
     } else {
         let page = crate::mm::phys::alloc_page()
             .expect("map_page: OOM PD") as u64;
-        core::ptr::write_bytes(page as *mut u8, 0, PAGE_SIZE);
+        core::ptr::write_bytes((page + HIGHER_HALF) as *mut u8, 0, PAGE_SIZE);
         pdpt.set(pdpt_index(vaddr), Entry::new(page, LINK));
-        page as *mut PageTable
-    };
-    let pd = &mut *pd;
+        let pd_raw = (page + HIGHER_HALF) as *mut PageTable;
+        pd = unsafe { &mut *pd_raw };
+    }
 
     // --- PD → PT ---
     let pde = pd.entry(pd_index(vaddr));
     let pt = if pde.is_present() && !pde.is_huge() {
         // PD pointe déjà vers une PT existante.
-        pde.addr() as *mut PageTable
+        (pde.addr() + HIGHER_HALF) as *mut PageTable
     } else if pde.is_present() && pde.is_huge() {
-        // Grande page 2 Mio (HUGE) au niveau PD. On ne divise pas la plage :
-        // on ne garde que la page demandée. On alloue une nouvelle PT et on
-        // y pose l'entry 4 Kio qui couvre `vaddr` et qui pointe vers
-        // `paddr`. C'est la seule voie pour mapper un BAR MMIO arbitraire
-        // (ex: 0xfeb91000) dans le higher-half.
+        // Grande page 2 Mio (HUGE) au niveau PD — higher-half (PD_HIGH).
+        // On la divise : nouvelle PT 4 Kio, seule l'entry couvrant
+        // `vaddr` est posée (→ `paddr`). Indispensable pour mapper un
+        // BAR MMIO arbitraire (ex: framebuffer GOP à 0x80000000) dans le
+        // higher-half : sans ce split, `vaddr` reste mappé sur la RAM
+        // sous-jacente et les écritures sont perdues (écran noir —
+        // régression J7-B2, cf. journal).
         let page = crate::mm::phys::alloc_page()
             .expect("map_page: OOM PT (huge-page split)") as u64;
-        let new_pt = &mut *(page as *mut PageTable);
+        let new_pt = (page + HIGHER_HALF) as *mut PageTable;
         // Seule l'entry qui couvre `vaddr` est posée.
+        let new_pt = unsafe { &mut *new_pt };
+        new_pt.clear();
         new_pt.set(pt_index(vaddr), Entry::new(paddr, PRESENT | WRITABLE));
         pd.set(pd_index(vaddr), Entry::new(page, LINK));
         unsafe {
@@ -747,13 +788,13 @@ pub unsafe fn map_page(vaddr: u64, paddr: u64, flags: u64) {
                 options(nostack, preserves_flags)
             );
         }
-        page as *mut PageTable
+        (page + HIGHER_HALF) as *mut PageTable
     } else {
         let page = crate::mm::phys::alloc_page()
             .expect("map_page: OOM PT") as u64;
-        core::ptr::write_bytes(page as *mut u8, 0, PAGE_SIZE);
+        core::ptr::write_bytes((page + HIGHER_HALF) as *mut u8, 0, PAGE_SIZE);
         pd.set(pd_index(vaddr), Entry::new(page, LINK));
-        page as *mut PageTable
+        (page + HIGHER_HALF) as *mut PageTable
     };
     let pt = &mut *pt;
 

@@ -7,7 +7,7 @@
 //! - `recv()` : réception d'une trame Ethernet
 //! - `arp_probe()` : émet un ARP « who-has » et attend la réponse
 
-use crate::io::{inb, inl, inw, outb, outl, outw};
+use crate::io::{inl, inw, outb, outl, outw};
 use crate::mm::phys::alloc_page;
 
 // ---------------------------------------------------------------------------
@@ -386,8 +386,8 @@ pub unsafe fn init() -> bool {
     outl(io_base + 4, VIRTIO_NET_F_MAC as u32);
 
     // Queues RX (0) et TX (1).
-    virtq_init(VIRTIO_NET_BASE, 0, &mut RXQ);
-    virtq_init(VIRTIO_NET_BASE, 1, &mut TXQ);
+    virtq_init(VIRTIO_NET_BASE, 0, core::ptr::addr_of_mut!(RXQ));
+    virtq_init(VIRTIO_NET_BASE, 1, core::ptr::addr_of_mut!(TXQ));
 
     // DRIVER_OK.
     outb(
@@ -399,9 +399,10 @@ pub unsafe fn init() -> bool {
     VIRTIO_NET_IRQ = (irq_cfg & 0xFF) as u8;
     VIRTIO_NET_READY = true;
 
+    let irq = VIRTIO_NET_IRQ;
     crate::console::print(format_args!(
         "virtio-net: device PCI trouve, IRQ={}, base=0x{:x}\n",
-        VIRTIO_NET_IRQ, io_base
+        irq, io_base
     ));
 
     true
@@ -475,7 +476,7 @@ pub unsafe fn rx_init_buffers() {
     for _ in 0..16 {
         let page = alloc_page().expect("virtio_net: rx buffer");
         core::ptr::write_bytes(page as *mut u8, 0, 0x1000);
-        rx_post(&mut RXQ, page as u64, 0x1000);
+        rx_post(core::ptr::addr_of_mut!(RXQ), page as u64, 0x1000);
     }
 // Notifier le device qu'il y a des descripteurs disponibles.
     crate::io::outw(VIRTIO_NET_BASE as u16 + 16, 0);

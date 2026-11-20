@@ -257,6 +257,7 @@ pub extern "C" fn handle_exception(frame: *const ExceptionFrame) -> ! {
         "vecteur {} ({})\n", f.vector, vector_name(f.vector)
     ));
     console::print(format_args!("rip      : {:#018x}\n", f.rip));
+    console::print(format_args!("cs/rflags: {:#x}/{:#x}\n", f.cs, f.rflags));
     console::print(format_args!("code     : {:#x}\n", f.error_code));
 
     // #PF : CR2 donne l'adresse fautive.

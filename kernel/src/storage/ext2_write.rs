@@ -6,8 +6,6 @@ use crate::storage::ide;
 // We'll reuse ext2's read_block/write helpers via ide
 // Need access to BLOCK_SIZE etc. — re-read from superblock
 
-const EXT2_ROOT_INO: u32 = 2;
-
 /// Tampons partagés uniques (économie BSS ~28 Kio, cf. seuil noyau).
 static mut WBITMAP: [u8; 4096] = [0u8; 4096];
 static mut WSCRATCH: [u8; 4096] = [0u8; 4096];
@@ -64,7 +62,7 @@ unsafe fn alloc_block() -> u32 {
 
     let block_bitmap_block = read_u32(&gd_buf, 0); // bg_block_bitmap at offset 0
 
-    let bitmap: &mut [u8] = unsafe { &mut WBITMAP };
+    let bitmap: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WBITMAP) };
     if !read_block(block_bitmap_block, bitmap) { return 0; }
 
     let total_blocks = ext2::TOTAL_BLOCKS; // depuis le superblock
@@ -78,7 +76,7 @@ unsafe fn alloc_block() -> u32 {
             if !write_block(block_bitmap_block, bitmap) { return 0; }
 
             // Zero the block
-            let _ = write_block(i as u32, unsafe { &WSCRATCH });
+            let _ = write_block(i as u32, unsafe { &*core::ptr::addr_of!(WSCRATCH) });
 
             return i as u32;
         }
@@ -94,7 +92,7 @@ unsafe fn alloc_inode() -> u32 {
 
     let inode_bitmap_block = read_u32(&gd_buf, 4); // bg_inode_bitmap at offset 4
 
-    let bitmap: &mut [u8] = unsafe { &mut WBITMAP };
+    let bitmap: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WBITMAP) };
     if !read_block(inode_bitmap_block, bitmap) { return 0; }
 
     // First non-reserved inode is 11 (s_first_ino). Inode N -> bit (N-1) in bitmap.
@@ -136,7 +134,7 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
         block_nums[i] = b;
 
         // Write data to block
-        let block_buf: &mut [u8] = unsafe { &mut WSCRATCH };
+        let block_buf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WSCRATCH) };
         let off = i * bs;
         let chunk = bs.min(data.len() - off);
         if off < data.len() {
@@ -164,7 +162,7 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
 
     // Write inode to disk
     // Find inode table block
-    let gd_buf: &mut [u8] = unsafe { &mut WSCRATCH };
+    let gd_buf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WSCRATCH) };
     let gd_block = ext2::FIRST_DATA_BLOCK + 1;
     if !read_block(gd_block, gd_buf) { return 0; }
     let inode_table_block = read_u32(gd_buf, 8);
@@ -176,7 +174,7 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
 
     let target_block = inode_table_block + block_offset;
     // Read existing block, modify, write back
-    let block_buf: &mut [u8] = unsafe { &mut WSCRATCH };
+    let block_buf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WSCRATCH) };
     if !read_block(target_block, block_buf) { return 0; }
     for i in 0..ext2::INODE_SIZE as usize {
         block_buf[off_in_block + i] = inode_buf[i];
@@ -186,12 +184,12 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
     // Add directory entry in root directory (inode 2)
     // Read root inode
     static mut ROOT_INO_BUF: [u8; 256] = [0u8; 256];
-    let root_inode_buf = unsafe { &mut ROOT_INO_BUF };
+    let root_inode_buf = unsafe { &mut *core::ptr::addr_of_mut!(ROOT_INO_BUF) };
     if !ext2::read_inode(2, root_inode_buf) { return 0; }
 
     // Find a block with space, or use first direct block
     let root_block_num = read_u32(root_inode_buf, 40); // i_block[0]
-    let dir_block: &mut [u8] = unsafe { &mut WSCRATCH };
+    let dir_block: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WSCRATCH) };
     if !read_block(root_block_num, dir_block) { return 0; }
 
     // Find end of directory entries (rec_len chain)
@@ -234,7 +232,7 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
         // Need a new block — allocate
         let new_block = alloc_block();
         if new_block == 0 { return 0; }
-        let new_dir_block: &mut [u8] = unsafe { &mut WSCRATCH };
+        let new_dir_block: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(WSCRATCH) };
         // First entry in new block
         write_u32(new_dir_block, 0, ino);
         write_u16(new_dir_block, 4, ext2::BLOCK_SIZE as u16);
@@ -247,7 +245,6 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
 
         // Update root inode to add block pointer
         // Find next free direct block slot
-        let mut slot = 12usize; // start after direct blocks (should use indirect, but keep simple)
         // Actually, for simplicity, just use the next available direct slot
         // Root dir usually has space in first block, so this path is rare
         // Let's just print a warning
@@ -265,4 +262,3 @@ pub unsafe fn create_file(name: &[u8], data: &[u8]) -> u32 {
     ino
 }
 
-pub fn is_ready() -> bool { true }

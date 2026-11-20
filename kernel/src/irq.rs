@@ -118,6 +118,8 @@ fn handle_keyboard() {
         let k = core::ptr::read_volatile(core::ptr::addr_of!(KEY_COUNT));
         core::ptr::write_volatile(core::ptr::addr_of_mut!(KEY_COUNT), k + 1);
     }
+    // Set 1 envoie le bit haut à 1 pour une relâchement (break code).
+    crate::input::evdev::push_key_event(sc, sc & 0x80 == 0, false);
 }
 
 /// Handler souris (IRQ 12, vecteur 44).

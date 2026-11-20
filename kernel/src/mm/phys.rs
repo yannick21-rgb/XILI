@@ -229,6 +229,26 @@ pub fn alloc_page() -> Option<usize> {
         None
     }
 }
+pub fn alloc_page_low() -> Option<usize> {
+    // Allouer une page physique sous 1 Gio (identity-mapped).
+    const LOW_LIMIT: usize = (1024 * 1024 * 1024) / PAGE_SIZE;
+    // Rechercher une page libre sous LOW_LIMIT.
+    for page in 0..LOW_LIMIT {
+        let word = word_of(page);
+        let bit = bit_of(page);
+        unsafe {
+            if (BITMAP[word] & (1u64 << bit)) == 0 {
+                // page libre
+                BITMAP[word] |= 1u64 << bit;
+                USED += 1;
+                FREE -= 1;
+                return Some(page * PAGE_SIZE);
+            }
+        }
+    }
+    // Fallback : alloc_page normal
+    alloc_page()
+}
 
 /// Libère une page allouée par [`alloc_page`].
 ///

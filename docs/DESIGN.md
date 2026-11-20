@@ -473,6 +473,12 @@ la bande 2 px. La lisière reste lisible, elle perd juste la lumière.
 > seule) est considéré comme le comportement sûr. C'est écrit plutôt que
 > prétendu mesuré.
 
+**Consolidation design — 2026-10-31.** La décision 2026-10-29 (« le halo doit
+être lumineux ») est **validée tel quel** : bande 2 px + halo 14 px. Le repli
+(bande seule) est **accepté** comme comportement de secours pour le moment ;
+la mesure llvmpulse à J7 restera le critère de re-validation du budget (§3).
+Couleur `primary` par thème, quel que soit le mode.
+
 ---
 
 ### 10.6 Mosaïque automatique (décision 2026-10-29)

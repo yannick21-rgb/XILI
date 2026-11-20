@@ -14,10 +14,10 @@ Légende : ✅ fait · 🔄 en cours · ⬜ à faire
 | J0 | Cadrage, outillage, CI | 2–3 semaines | ✅ |
 | J1 | Boot + console | 1–2 mois | ✅ |
 | J2 | Mémoire | 2–4 mois | ✅ |
-| J3 | Processus + shell | 3–6 mois | ✅ |
+| J3 | Processus + shell | 3–6 mois | 🔄 |
 | J4 | Alpine (userland complet) | 4–8 mois | 🔄 |
-| J5 | Réseau | 2–4 mois | ⬜ |
-| J6 | Stockage robuste | 2–4 mois | ⬜ |
+| J5 | Réseau | 2–4 mois | 🔄 |
+| J6 | Stockage robuste | 2–4 mois | 🔄 |
 | J7 | Graphique + compositeur | 6–12 mois | 🔄 |
 | J8 | Wine / Windows | 3–6 mois | ⬜ |
 | J9 | 32 bits / WoW64 | 2–4 mois | ⬜ |
@@ -61,8 +61,8 @@ J1: noyau charge, mode long actif, console OK.
 ```
 
 **Limites connues**
-- Boot BIOS uniquement (GRUB), pas encore UEFI.
-- Pas de memory map exploitée, pas d'interruptions.
+- GRUB démarre le noyau en BIOS et sous UEFI. Le chargeur reste GRUB ;
+  aucune validation sur matériel réel.
 
 ---
 
@@ -78,9 +78,9 @@ J1: noyau charge, mode long actif, console OK.
 2. ~~Parseur de memory map (UEFI ou E820).~~ **Fait** : lecture de la MBI
    Multiboot2, tags 1 et 6, affichage de la synthèse et du détail.
 3. ~~Paging noyau : 4 niveaux, 4 Kio + 2 Mio, higher-half.~~ **Partiel** :
-   tables 4 niveaux construites en Rust, identity + higher-half en pages de
-   2 Mio, une page de 4 Kio, CR3 chargé et vérifié. **Le noyau n'est pas
-   encore relié en higher-half** — il tourne à 1 Mio.
+   tables 4 niveaux, identité + higher-half en pages de 2 Mio, avec pages
+   de 4 Kio pour les mappings dynamiques. Le noyau est relié et exécuté en
+   higher-half (`make test` vérifie l'accès à un symbole higher-half).
 4. Allocateur physique bitmap (puis buddy).
 5. ~~Allocateur noyau slab (`kmalloc`/`kfree`).~~ **Fait** : free-list first-fit avec
    expansion par pages du physical allocator. 8 pages (32 Kio) réservées à l'init.
@@ -114,7 +114,7 @@ J1: noyau charge, mode long actif, console OK.
 
 ---
 
-## J3 — Processus, appels système, premier shell ⬜
+## J3 — Processus, appels système, premier shell 🔄
 
 **Objectif** : exécuter un binaire ELF et obtenir un shell.
 
@@ -204,6 +204,16 @@ J1: noyau charge, mode long actif, console OK.
 - Marqueur : `J5.5: DNS OK` (example.com -> IP).
 - Reste : cache, DHCP (IP statique conservée).
 
+**J4.2 (2026-11-09) — execve depuis le disque ext2** ✅
+- `run_ext2_elf_static(ino, name, ...)` : lecture d'un ELF depuis un inode
+  ext2 via `phys::alloc_page` (identity-mapped), chargement avec
+  `elf::load_elf`, exécution via `entry_ring3`. Validé avec hello.elf
+  (inode 192) sur une image ext2 préparée avec debugfs :
+  `J4.2: execve depuis ext2 OK` + `Hello from user program!`.
+- Prochaine étape pour clôturer J4 : monter le rootfs Alpine comme racine
+  (fusion /proc et /dev déjà en mémoire) et lancer /bin/busybox (musl
+  dynamique, PT_INTERP déjà géré).
+
 **J4-D (2026-11-06) — attente, clone, /proc, /dev** ✅
 - `epoll_create1/ctl/wait/pwait`, `eventfd2`, `signalfd4`, `timerfd_*`
   (objets VFS dédiés, ticks virtuels), `clone` (= fork sans THREAD).
@@ -239,7 +249,7 @@ J1: noyau charge, mode long actif, console OK.
 
 ---
 
-## J5 — Réseau ⬜
+## J5 — Réseau 🔄
 
 **Objectif** : connecter l'OS.
 
@@ -283,6 +293,28 @@ J1: noyau charge, mode long actif, console OK.
 - AHCI : init validée (ich9-ahci), lecture DMA à régler, non câblée
   au boot (casse l'entrée ring3 — layout limite).
 - Reste : AHCI lecture + câblage boot, ext4, snapshots, swap.
+
+**J6-D (2026-11-16) — lecture ext2 via VFS** ✅
+- `vfs::lookup` résout les chemins ext2 et retourne des fichiers/répertoires;
+  `read` et `lseek` lisent les fichiers par inode, avec offset et indirect
+  simple. `getdents64` énumère maintenant les entrées ext2 et conserve le
+  curseur du descripteur. `make test-storage` vérifie lecture et découverte de
+  `/hello.txt` à la racine.
+- `vfs::mount_ext2_root` sélectionne explicitement ext2 comme racine VFS après
+  son initialisation; l'initrd sert de repli pour les chemins absents.
+- Diagnostic QEMU : LLD publiait `_kend` au début du BSS; l'allocateur pouvait
+  donc allouer les pages du noyau. Les bornes BSS utilisent maintenant
+  `ADDR(.bss)` et `SIZEOF(.bss)`; le démarrage et le test stockage passent.
+- Permissions et gestion complète des erreurs disque restent à faire; les
+  écritures sont traitées par le chemin J6-C.
+
+**J4-E (2026-11-16) — démarrage de BusyBox `sh`** 🟡
+- `make test-busybox` lance `busybox sh -c 'echo XILI_BUSYBOX_SH_OK'`;
+  le shell et son builtin `echo` passent dans QEMU.
+- La pile ELF fournit une paire `AT_NULL` correcte et `AT_RANDOM`; l'ancien
+  auxv était décalé et faisait planter le démarrage du shell.
+- Reste à valider `exit`, `ls`/`cat` et le mode interactif avec les syscalls
+  et les fichiers du VFS.
 
 
 **Objectif** : ne pas perdre de données.

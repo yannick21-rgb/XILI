@@ -76,14 +76,14 @@ SECTIONS
      * GRUB ne zère pas toujours le BSS des segments higher-half
      * (p_vaddr != p_paddr) : on ne s'y fie pas. */
     .bss (NOLOAD) : AT(. - HIGHER_HALF) {
-        _bss_start = .;
         *(COMMON)
         *(.bss .bss.*)
-        _bss_end = .;
-        _kend = .;         /* fin du noyau (image + BSS) : virtuel, en higher-half.
-                             * L'allocateur physique le convertit en adresse
-                             * physique de fin pour savoir quoi réserver. */
     }
+    /* ADDR/SIZEOF évitent l'adresse incorrecte du compteur de localisation
+     * avec une section NOLOAD higher-half sous LLD. */
+    _bss_start = ADDR(.bss);
+    _bss_end = ADDR(.bss) + SIZEOF(.bss);
+    _kend = _bss_end;      /* fin du noyau (image + BSS), en higher-half. */
 
     /DISCARD/ :
     {

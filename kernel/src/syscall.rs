@@ -135,10 +135,12 @@ const SYS_TIMERFD_GETTIME: u64 = 87;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
 const SYS_ACCEPT: u64 = 43;
-const SYS_SENDMSG: u64 = 44;
-const SYS_RECVMSG: u64 = 45;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
+// Linux x86-64 syscall numbers. These are distinct from sendto/recvfrom;
+// returning ENOSYS is safer until msghdr/iovec handling is implemented.
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
 const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 const SYS_SETSOCKOPT: u64 = 54;
@@ -178,7 +180,6 @@ const SYS_TEST_DONE: u64 = 0x1FF;
 pub enum ProcState {
     Running,
     Ready,
-    Waiting,
     Zombie,
 }
 
@@ -206,6 +207,7 @@ static mut CTXS: [Option<SavedCtx>; task::MAX_TASKS] = [None; task::MAX_TASKS];
 /// une copie de la pile du parent, sinon parent/enfant se corrompent
 /// mutuellement l'adresse de retour (pile partagée, même CR3).
 static mut USER_STACKS: [[u8; 8192]; 1] = [[0; 8192]; 1];
+const MAX_USER_STACKS: usize = 1;
 /// État par tâche userland : 0 Running, 1 Ready, 2 Waiting, 3 Zombie, 4 Free.
 static mut TASK_STATE: [u8; task::MAX_TASKS] = [4; task::MAX_TASKS];
 /// Switch coopératif demandé par wait4/exit, appliqué par handle_syscall
@@ -254,9 +256,9 @@ unsafe fn find_ready(exclude: usize) -> Option<usize> {
 }
 
 static mut PROCESSES: [Option<Process>; 16] = [None; 16];
+const MAX_PROCESSES: usize = 16;
 #[link_section = ".data"]
 static mut NEXT_PID: u64 = 1;
-static mut CURRENT_TASK_ID: usize = 0;
 #[link_section = ".data"]
 static mut CURRENT_PID: u64 = 1;
 static mut CURRENT_CWD: [u8; 64] = [0; 64];
@@ -268,7 +270,7 @@ pub fn current_exe_name() -> [u8; 64] { unsafe { CURRENT_EXE } }
 pub unsafe fn set_current_exe(name: &[u8]) {
     CURRENT_EXE = [0; 64];
     let n = core::cmp::min(name.len(), 63);
-    core::ptr::copy_nonoverlapping(name.as_ptr(), CURRENT_EXE.as_mut_ptr(), n);
+    core::ptr::copy_nonoverlapping(name.as_ptr(), core::ptr::addr_of_mut!(CURRENT_EXE).cast::<u8>(), n);
 }
 
 /// Tâche du processus userland courant (0 = noyau principal).
@@ -336,8 +338,8 @@ fn sys_fork(gpr_ptr: u64) -> i64 {
         // haut de la pile enfant, RSP ajusté d'autant.
         let parent_rsp = gprs[14]; // R15 = user RSP
         const COPY: usize = 4096;
-        let slot = child_task_id % USER_STACKS.len();
-        let child_base = USER_STACKS[slot].as_mut_ptr() as u64;
+        let slot = child_task_id % MAX_USER_STACKS;
+        let child_base = core::ptr::addr_of_mut!(USER_STACKS[slot]).cast::<u8>() as u64;
         let child_rsp = child_base + 8192 - COPY as u64;
         core::ptr::copy_nonoverlapping(parent_rsp as *const u8, child_rsp as *mut u8, COPY);
         gprs[14] = child_rsp;
@@ -438,8 +440,6 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
     task.saved_rsp = rsp;
     task.is_user = true;
 }
-
-/// Enregistre le processus userland courant comme tâche du scheduler.
 ///
 /// Construit un frame d'interruption factice (rip = adresse de reprise,
 /// cs = USER_CS, rflags = IF) sur la pile de la tâche, puis la rend
@@ -503,7 +503,10 @@ fn name_str(name: &[u8]) -> &str {
 /// par un nouveau programme ELF.
 fn sys_execve(filename: u64, _argv: u64, _envp: u64) -> i64 {
     // 1. Lire le nom de fichier depuis l'espace utilisateur.
-    let name = unsafe { read_user_str(filename) };
+    let name = match unsafe { read_user_str(filename) } {
+        Some(name) => name,
+        None => return -14,
+    };
     let len = name.iter().position(|&b| b == 0).unwrap_or(64);
     let name_slice = &name[..len];
     crate::console::print(format_args!(
@@ -548,7 +551,7 @@ fn sys_wait4(pid: i64, wstatus: u64, _options: u64) -> i64 {
     // 1) Enfant déjà zombie -> retour immédiat (pid réel, pas task_id).
     let target: Option<usize> = unsafe {
         let mut found = None;
-        for i in 0..PROCESSES.len() {
+        for i in 0..MAX_PROCESSES {
             if let Some(proc) = PROCESSES[i] {
                 if proc.ppid == current_pid && proc.state == ProcState::Zombie
                     && (pid == -1 || proc.pid as i64 == pid)
@@ -563,7 +566,7 @@ fn sys_wait4(pid: i64, wstatus: u64, _options: u64) -> i64 {
 
     if let Some(i) = target {
         let proc = unsafe { PROCESSES[i] }.unwrap();
-        if wstatus != 0 && user_buf_ok(wstatus, 4) {
+        if wstatus != 0 && user_buf_writable(wstatus, 4) {
             unsafe {
                 let code = (proc.exit_code as i32) << 8;
                 core::ptr::write_volatile(wstatus as *mut i32, code);
@@ -582,7 +585,11 @@ fn sys_wait4(pid: i64, wstatus: u64, _options: u64) -> i64 {
             if TASK_STATE[i] == 1 && CTXS[i].is_some() {
                 let child_pid = CTXS[i].as_ref().unwrap().pid;
                 // L'enfant doit être un enfant du courant.
-                let is_child = PROCESSES.iter().any(|p| matches!(p, Some(pr) if pr.task_id == i && pr.ppid == current_pid));
+                let processes = core::slice::from_raw_parts(
+                    core::ptr::addr_of!(PROCESSES).cast::<Option<Process>>(),
+                    MAX_PROCESSES,
+                );
+                let is_child = processes.iter().any(|p| matches!(p, Some(pr) if pr.task_id == i && pr.ppid == current_pid));
                 if is_child && (pid == -1 || child_pid as i64 == pid) {
                     PENDING_SWITCH = i;
                     TASK_STATE[cur_task] = 2; // Waiting
@@ -597,6 +604,7 @@ fn sys_wait4(pid: i64, wstatus: u64, _options: u64) -> i64 {
 /// sys_pipe(fildes) — crée un pipe anonyme.
 /// fildes pointe vers un tableau de 2 entiers (read_fd, write_fd).
 fn sys_pipe(fildes: u64) -> i64 {
+    if !user_buf_writable(fildes, 8) { return -14; }
     match unsafe { crate::vfs::pipe() } {
         Some((read_fd, write_fd)) => {
             unsafe {
@@ -632,7 +640,11 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
     // Adresse de base de l'espace mmap utilisateur (au-dessus du tas).
     const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
 
-    let num_pages = ((length + 0xFFF) & !0xFFF) / 0x1000;
+    let rounded_len = match length.checked_add(0xFFF) {
+        Some(value) => value & !0xFFF,
+        None => return -22,
+    };
+    let num_pages = rounded_len / 0x1000;
 
     // Choisir l'adresse de départ.
     let base = if addr != 0 {
@@ -654,6 +666,14 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
     } else {
         MMAP_BASE
     };
+
+    let map_len = match num_pages.checked_mul(0x1000) {
+        Some(value) => value,
+        None => return -22,
+    };
+    if base >= USER_SPACE_TOP || map_len > USER_SPACE_TOP - base {
+        return -22;
+    }
 
     // Allouer et mapper chaque page.
     let mut flags_page = crate::mm::paging::PRESENT;
@@ -677,11 +697,20 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
             None => {
                 // Libérer les pages déjà allouées.
                 for j in 0..i {
-                    unsafe { crate::mm::phys::free_page(paddrs[j as usize] as usize) };
+                    crate::mm::phys::free_page(paddrs[j as usize] as usize);
                 }
                 return -12; // -ENOMEM
             }
         };
+        // MAP_ANONYMOUS doit exposer des pages initialisées à zéro, comme
+        // Linux; sinon un userland voit des données résiduelles du noyau.
+        unsafe {
+            core::ptr::write_bytes(
+                (paddr + crate::mm::paging::HIGHER_HALF) as *mut u8,
+                0,
+                0x1000,
+            );
+        }
         paddrs[i as usize] = paddr;
     }
 
@@ -888,7 +917,6 @@ const SYS_R11: usize = 80;  // user RFLAGS (saved by syscall)
 /// syscalls (espace utilisateur "utilisé" du noyau : programmes ring3
 /// en dessous de 4 GiB). Tout buffer dépassant cette frontière est
 /// considéré comme invalide (-EFAULT) — CR-3.
-const USER_BUF_LIMIT: u64 = 0x1_0000_0000;
 
 /// Limite haute de l'espace utilisateur (au-delà : noyau).
 ///
@@ -896,12 +924,37 @@ const USER_BUF_LIMIT: u64 = 0x1_0000_0000;
 /// adresses appartiennent au noyau (higher-half). Les buffers
 /// utilisateurs doivent rester sous cette limite.
 const USER_SPACE_TOP: u64 = 0x0000_8000_0000_0000;
+const USER_BRK_BASE: u64 = 0x6000_0000;
+static mut USER_BRK: u64 = USER_BRK_BASE;
+static mut USER_BRK_MAPPED: u64 = USER_BRK_BASE;
 
 /// Vérifie qu'un buffer `[addr, addr + len)` est entièrement dans
 /// l'espace utilisateur. Renvoie false si le pointeur est invalide ou
 /// si l'addition overflow (checked_add).
 fn user_buf_ok(addr: u64, len: u64) -> bool {
-    addr.checked_add(len).map_or(false, |end| end <= USER_SPACE_TOP)
+    user_buf_ok_mode(addr, len, false)
+}
+
+fn user_buf_writable(addr: u64, len: u64) -> bool {
+    user_buf_ok_mode(addr, len, true)
+}
+
+fn user_buf_ok_mode(addr: u64, len: u64, write: bool) -> bool {
+    let end = match addr.checked_add(len) {
+        Some(end) if end <= USER_SPACE_TOP => end,
+        _ => return false,
+    };
+    if len == 0 { return true; }
+    let mut page = addr & !0xFFF;
+    let last = (end - 1) & !0xFFF;
+    loop {
+        if !unsafe { crate::mm::paging::user_accessible(page, write) } { return false; }
+        if page == last { return true; }
+        page = match page.checked_add(0x1000) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
 }
 
 /// sys_write(fd, buf, count) — écrit sur le port série pour fd=1.
@@ -935,7 +988,7 @@ fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
     if idx >= MAX_FD {
         return -9; // -EBADF
     }
-    if !user_buf_ok(buf, count) {
+    if !user_buf_writable(buf, count) {
         return -14; // -EFAULT : buffer hors de l'espace utilisateur
     }
     unsafe {
@@ -964,13 +1017,45 @@ fn sys_close(fd: u64) -> i64 {
 
 /// sys_brk(addr) — définit ou interroge le point d'ancre du tas (heap).
 ///
-/// addr=0 : renvoie l'adresse courante (query).
-/// addr!=0 : accepte le nouvel addr (pas de vraie gestion mémoire pour l'instant).
+/// addr=0 : renvoie l'adresse courante. Les pages sont allouées à la demande
+/// et mappées user/RW/NX; le break ne peut dépasser l'espace utilisateur.
 fn sys_brk(addr: u64) -> i64 {
-    if addr == 0 {
-        0x6000_0000  // adresse de base du tas utilisateur (user-space, pas noyau)
-    } else {
-        addr as i64
+    unsafe {
+        if addr == 0 {
+            return USER_BRK as i64;
+        }
+        if addr < USER_BRK_BASE || addr > USER_SPACE_TOP {
+            return USER_BRK as i64;
+        }
+
+        if addr > USER_BRK_MAPPED {
+            let map_start = (USER_BRK_MAPPED + 0xFFF) & !0xFFF;
+            let map_end = (addr + 0xFFF) & !0xFFF;
+            let mut va = map_start;
+            while va < map_end {
+                let pa = match crate::mm::phys::alloc_page() {
+                    Some(page) => page as u64,
+                    None => return USER_BRK as i64,
+                };
+                core::ptr::write_bytes(
+                    (pa + crate::mm::paging::HIGHER_HALF) as *mut u8,
+                    0,
+                    4096,
+                );
+                crate::mm::paging::map_page(
+                    va,
+                    pa,
+                    crate::mm::paging::PRESENT
+                        | crate::mm::paging::WRITABLE
+                        | crate::mm::paging::USER
+                        | crate::mm::paging::NOEXEC,
+                );
+                va += 4096;
+                USER_BRK_MAPPED = va;
+            }
+        }
+        USER_BRK = addr;
+        USER_BRK as i64
     }
 }
 
@@ -1001,7 +1086,9 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     }
 
     let num_pages = ((len + 0xFFF) & !0xFFF) / 0x1000;
-    let mut flags = crate::mm::paging::PRESENT;
+    // mprotect ne doit jamais supprimer le droit U/S requis à toutes les
+    // pages du processus, y compris lorsqu'il ne change que PROT_READ.
+    let mut flags = crate::mm::paging::PRESENT | crate::mm::paging::USER;
     if prot & 0x2 != 0 {
         flags |= crate::mm::paging::WRITABLE;
     }
@@ -1049,7 +1136,7 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
 /// Layout Linux x86-64 : sysname, nodename, release, version, machine,
 /// domainname — chacun 65 octets, NUL-terminés.
 fn sys_uname(buf: u64) -> i64 {
-    if !user_buf_ok(buf, 390) {
+    if !user_buf_writable(buf, 390) {
         return -14; // -EFAULT
     }
 
@@ -1090,7 +1177,7 @@ fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
             0
         }
         ARCH_GET_FS => {
-            if addr == 0 || !user_buf_ok(addr, 8) {
+            if addr == 0 || !user_buf_writable(addr, 8) {
                 return -14; // -EFAULT
             }
             let val = unsafe { rdmsr(0xC000_0100) };
@@ -1114,18 +1201,18 @@ fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
 }
 
 /// sys_prctl(option, arg2, arg3, arg4, arg5) — contrôle de processus.
-fn sys_prctl(option: u64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
+fn sys_prctl(option: u64, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
     match option {
         15 => {
             // PR_SET_NAME : fixe le nom du thread (16 octets max).
-            if arg2 == 0 || !user_buf_ok(arg2, 16) {
+            if arg2 == 0 || !user_buf_writable(arg2, 16) {
                 return -14; // -EFAULT
             }
             0
         }
         16 => {
             // PR_GET_NAME : lit le nom du thread.
-            if arg2 == 0 || !user_buf_ok(arg2, 16) {
+            if arg2 == 0 || !user_buf_writable(arg2, 16) {
                 return -14;
             }
             unsafe { core::ptr::write_bytes(arg2 as *mut u8, 0, 16) };
@@ -1154,10 +1241,10 @@ fn sys_set_robust_list(_head: u64, _len: u64) -> i64 {
 
 /// sys_get_robust_list(pid, head_ptr, len_ptr) — lit la liste robuste.
 fn sys_get_robust_list(_pid: i64, head_ptr: u64, len_ptr: u64) -> i64 {
-    if head_ptr != 0 && user_buf_ok(head_ptr, 8) {
+    if head_ptr != 0 && user_buf_writable(head_ptr, 8) {
         unsafe { core::ptr::write_volatile(head_ptr as *mut u64, 0) };
     }
-    if len_ptr != 0 && user_buf_ok(len_ptr, 8) {
+    if len_ptr != 0 && user_buf_writable(len_ptr, 8) {
         unsafe { core::ptr::write_volatile(len_ptr as *mut u64, 0) };
     }
     0
@@ -1167,7 +1254,7 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     if fd as usize >= MAX_FD {
         return -9; // -EBADF
     }
-    if !user_buf_ok(buf, count) {
+    if !user_buf_writable(buf, count) {
         return -14; // -EFAULT
     }
     match unsafe { crate::vfs::getdents64(fd as usize, buf as *mut u8, count as usize) } {
@@ -1253,7 +1340,10 @@ fn sys_futex(uaddr: u64, op: u32, val: u32, _timeout: u64, _uaddr2: u64, val3: u
             // dort pas vraiment, on rend la main et musl réessaie).
             let pid = unsafe { CURRENT_PID };
             unsafe {
-                for w in FUTEX_WAITERS.iter_mut() {
+                for w in core::slice::from_raw_parts_mut(
+                    core::ptr::addr_of_mut!(FUTEX_WAITERS).cast::<FutexWaiter>(),
+                    FUTEX_MAX_WAITERS,
+                ) {
                     if w.pid == 0 {
                         w.uaddr = uaddr;
                         w.val = val;
@@ -1269,7 +1359,10 @@ fn sys_futex(uaddr: u64, op: u32, val: u32, _timeout: u64, _uaddr2: u64, val3: u
             // Réveiller jusqu'à `val` attentes sur cette adresse.
             let mut woken = 0u32;
             unsafe {
-                for w in FUTEX_WAITERS.iter_mut() {
+                for w in core::slice::from_raw_parts_mut(
+                    core::ptr::addr_of_mut!(FUTEX_WAITERS).cast::<FutexWaiter>(),
+                    FUTEX_MAX_WAITERS,
+                ) {
                     if w.pid != 0 && w.uaddr == uaddr && woken < val {
                         w.pid = 0;
                         w.uaddr = 0;
@@ -1342,7 +1435,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
 
     match request {
         TCGETS => {
-            if !user_buf_ok(arg, core::mem::size_of::<Termios>() as u64) {
+            if !user_buf_writable(arg, core::mem::size_of::<Termios>() as u64) {
                 return -14; // -EFAULT
             }
             unsafe {
@@ -1355,7 +1448,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             0
         }
         TIOCGWINSZ => {
-            if !user_buf_ok(arg, core::mem::size_of::<Winsize>() as u64) {
+            if !user_buf_writable(arg, core::mem::size_of::<Winsize>() as u64) {
                 return -14; // -EFAULT
             }
             // 80 × 24 : la console VGA.
@@ -1379,7 +1472,6 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
 const SIGKILL: u64 = 9;
 const SIGTERM: u64 = 15;
 const SIGINT: u64 = 2;
-const SIGCHLD: u64 = 17;
 
 /// sys_rt_sigaction(signum, act, oldact) — installe un gestionnaire.
 ///
@@ -1389,7 +1481,7 @@ fn sys_rt_sigaction(signum: u64, act: u64, oldact: u64) -> i64 {
     if signum == 0 || signum > 64 {
         return -22; // -EINVAL
     }
-    if oldact != 0 && !user_buf_ok(oldact, 24) {
+    if oldact != 0 && !user_buf_writable(oldact, 24) {
         return -14; // -EFAULT
     }
     if oldact != 0 {
@@ -1406,7 +1498,7 @@ fn sys_rt_sigaction(signum: u64, act: u64, oldact: u64) -> i64 {
 /// sys_rt_sigprocmask(how, set, oldset) — masque de signaux.
 fn sys_rt_sigprocmask(_how: u64, set: u64, oldset: u64) -> i64 {
     if oldset != 0 {
-        if !user_buf_ok(oldset, 8) {
+        if !user_buf_writable(oldset, 8) {
             return -14; // -EFAULT
         }
         unsafe { core::ptr::write_volatile(oldset as *mut u64, 0) };
@@ -1427,7 +1519,7 @@ fn sys_kill(pid: u64, sig: u64) -> i64 {
     unsafe { crate::vfs::signalfd_notify(sig) };
     if sig == SIGKILL || sig == SIGTERM || sig == SIGINT {
         unsafe {
-            for i in 0..PROCESSES.len() {
+            for i in 0..MAX_PROCESSES {
                 if let Some(proc) = PROCESSES[i] {
                     if proc.pid == pid && proc.state == ProcState::Running {
                         PROCESSES[i] = Some(Process {
@@ -1442,7 +1534,7 @@ fn sys_kill(pid: u64, sig: u64) -> i64 {
         }
         return -3; // -ESRCH
     }
-    // SIGCHLD et les autres : acceptés sans effet.
+    // Les autres signaux (dont SIGCHLD) sont acceptés sans effet.
     0
 }
 
@@ -1455,7 +1547,7 @@ fn sys_tgkill(tgid: u64, _tid: u64, sig: u64) -> i64 {
 ///
 /// Remplit avec des octets dérivés du compteur de ticks et du PIT.
 fn sys_getrandom(buf: u64, count: u64, _flags: u64) -> i64 {
-    if !user_buf_ok(buf, count) {
+    if !user_buf_writable(buf, count) {
         return -14; // -EFAULT
     }
     unsafe {
@@ -1511,7 +1603,7 @@ fn sys_exit(gpr_ptr: u64, code: u64) -> i64 {
     // on le pose dans son SavedCtx avant le switch.
     unsafe {
         // Marquer mon état zombie + exit_code dans PROCESSES.
-        for i in 0..PROCESSES.len() {
+        for i in 0..MAX_PROCESSES {
             if let Some(proc) = PROCESSES[i] {
                 if proc.task_id == my_task {
                     PROCESSES[i] = Some(Process { state: ProcState::Zombie, exit_code: code as i64, ..proc });
@@ -1523,7 +1615,7 @@ fn sys_exit(gpr_ptr: u64, code: u64) -> i64 {
                         // wstatus du parent (RSI sauvegardé à wait4) : code<<8.
                         if let Some(pctx) = &mut CTXS[parent_task] {
                             let wstatus = pctx.gprs[4]; // RSI offset 32 -> index 4
-                            if wstatus != 0 && user_buf_ok(wstatus, 4) {
+                            if wstatus != 0 && user_buf_writable(wstatus, 4) {
                                 core::ptr::write_volatile(wstatus as *mut i32, (code as i32) << 8);
                             }
                             pctx.gprs[0] = my_pid; // RAX = pid enfant (retour wait4)
@@ -1579,6 +1671,7 @@ fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> i64 {
     if event_ptr == 0 && op != 2 {
         return -14;
     }
+    if event_ptr != 0 && !user_buf_ok(event_ptr, 12) { return -14; }
     let (events, data) = if event_ptr != 0 {
         unsafe {
             let ev = core::ptr::read_unaligned(event_ptr as *const u32);
@@ -1593,6 +1686,8 @@ fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64, _timeout: i64) -> 
     if events_ptr == 0 || maxevents == 0 || maxevents > 1024 {
         return -22;
     }
+    let capacity = core::cmp::min(maxevents, 32) * 12;
+    if !user_buf_writable(events_ptr, capacity) { return -14; }
     // Copie locale (12 o max par événement, 32 max ici) puis vers user.
     let mut tmp = [0u8; 12 * 32];
     let n = unsafe { crate::vfs::epoll_wait(epfd as usize, tmp.as_mut_ptr(), core::cmp::min(maxevents as usize, 32)) };
@@ -1623,6 +1718,7 @@ fn sys_signalfd(fd: u64, mask_ptr: u64, _sigsetsize: u64) -> i64 {
     }
     // mask_ptr pointe sur 8 octets (sigset_t minimal) ; fd==-1 = création.
     if fd == u64::MAX {
+        if mask_ptr != 0 && !user_buf_ok(mask_ptr, 8) { return -14; }
         let mask = if mask_ptr != 0 { unsafe { core::ptr::read_unaligned(mask_ptr as *const u64) } } else { 0 };
         match unsafe { crate::vfs::signalfd_create(mask) } {
             Some(nfd) => nfd as i64,
@@ -1713,7 +1809,7 @@ fn sys_getsockopt(_fd: u64, _level: u64, _name: u64, _optval: u64, _optlen: u64)
 
 fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, dest: u64, _destlen: u64) -> i64 {
     if !unsafe { crate::vfs::socket_fd_ok(fd as usize) } { return -9; }
-    if buf == 0 || !user_buf_ok(buf, len) { return -14; }
+    if buf == 0 || !user_buf_writable(buf, len) { return -14; }
     let (dst_ip, dst_port) = if dest != 0 {
         match unsafe { parse_sockaddr(dest) } { Some(v) => v, None => return -22 }
     } else {
@@ -1757,7 +1853,8 @@ fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, dest: u64, _destlen: u64
 
 fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, src: u64, srclen: u64) -> i64 {
     if !unsafe { crate::vfs::socket_fd_ok(fd as usize) } { return -9; }
-    if buf == 0 || !user_buf_ok(buf, len) { return -14; }
+    if buf == 0 || !user_buf_writable(buf, len) { return -14; }
+    if src != 0 && srclen >= 16 && !user_buf_writable(src, 16) { return -14; }
     let my_port = unsafe { crate::vfs::socket_local_port(fd as usize) };
     let mut rbuf = [0u8; 2048];
     for _ in 0..200 {
@@ -1798,7 +1895,7 @@ fn sys_getpid() -> i64 {
 
 /// sys_getcwd() — retourne le répertoire courant.
 pub fn sys_getcwd(buf: u64, size: u64) -> i64 {
-    if !user_buf_ok(buf, size) {
+    if !user_buf_writable(buf, size) {
         return -14; // -EFAULT : buffer user invalide
     }
     unsafe {
@@ -1862,7 +1959,8 @@ fn sys_gettid() -> i64 {
 
 /// Lit une chaîne NUL-terminée depuis l'espace utilisateur.
 /// `ptr` doit être validé (user_buf_ok) avant l'appel — CR-3/W4.
-unsafe fn read_user_str(ptr: u64) -> [u8; 64] {
+unsafe fn read_user_str(ptr: u64) -> Option<[u8; 64]> {
+    if ptr == 0 || !user_buf_ok(ptr, 64) { return None; }
     let mut buf = [0u8; 64];
     for i in 0..63 {
         let byte = core::ptr::read_volatile((ptr + i as u64) as *const u8);
@@ -1871,7 +1969,7 @@ unsafe fn read_user_str(ptr: u64) -> [u8; 64] {
         }
         buf[i] = byte;
     }
-    buf
+    Some(buf)
 }
 
 /// sys_openat(dirfd, pathname, flags, mode) — ouvre un fichier.
@@ -1879,7 +1977,10 @@ unsafe fn read_user_str(ptr: u64) -> [u8; 64] {
 /// Résout d'abord dans le VFS (fichiers /dev, /proc, répertoires), puis
 /// dans l'initrd. Retourne le descripteur, ou -errno.
 fn sys_openat(_dirfd: i64, pathname: u64, _flags: u64, _mode: u64) -> i64 {
-    let name = unsafe { read_user_str(pathname) };
+    let name = match unsafe { read_user_str(pathname) } {
+        Some(name) => name,
+        None => return -14,
+    };
     let len = name.iter().position(|&b| b == 0).unwrap_or(64);
     let name_slice = &name[..len];
 
@@ -1916,22 +2017,26 @@ fn sys_openat(_dirfd: i64, pathname: u64, _flags: u64, _mode: u64) -> i64 {
 
 /// sys_newfstatat(dirfd, pathname, statbuf, flags) — stat via le VFS.
 fn sys_newfstatat(_dirfd: i64, pathname: u64, statbuf: u64, _flags: u64) -> i64 {
-    let name = unsafe { read_user_str(pathname) };
+    let name = match unsafe { read_user_str(pathname) } {
+        Some(name) => name,
+        None => return -14,
+    };
     let len = name.iter().position(|&b| b == 0).unwrap_or(64);
     let name_slice = &name[..len];
 
     match unsafe { crate::vfs::lookup(name_slice) } {
         Some(inode) => {
             // CR-3 : le buffer stat user est valide avant écriture noyau.
-            if !user_buf_ok(statbuf, 144) {
+    if !user_buf_writable(statbuf, 144) {
                 return -14; // -EFAULT
             }
             unsafe {
                 core::ptr::write_bytes(statbuf as *mut u8, 0, 144);
                 let mode = match inode.file_type {
                     crate::vfs::FileType::Regular => 0x81A4,   // S_IFREG | 0644
+                    crate::vfs::FileType::Ext2File => 0x81A4,  // ext2 regular file
                     crate::vfs::FileType::CharDev => 0x21A4,   // S_IFCHR | 0644
-                    crate::vfs::FileType::Directory => 0x41ED, // S_IFDIR | 0755
+                    crate::vfs::FileType::Directory | crate::vfs::FileType::Ext2Directory => 0x41ED, // S_IFDIR | 0755
                     crate::vfs::FileType::Pipe => 0x81A4,      // S_IFIFO | 0644
                     crate::vfs::FileType::ProcFile => 0x81A4,  // S_IFIFO | 0644
                     _ => 0x81A4,
@@ -1979,6 +2084,7 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
     // convention syscall), pas le 5e (R8).
     let arg6 = unsafe { gpr(gpr_ptr, SYS_R9) };
 
+
     // J4-C : sauvegarder le contexte du processus dans sa tâche, pour
     // que `fork` puisse le cloner. Seulement si un processus userland
     // est enregistré (USER_TASK_ID != 0).
@@ -2012,7 +2118,10 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
         SYS_SIGNALFD4 => sys_signalfd(arg1, arg2, arg3),
         SYS_TIMERFD_CREATE => sys_timerfd_create(arg1, arg2),
         SYS_TIMERFD_SETTIME => sys_timerfd_settime(arg1, arg2, arg3, arg4),
-        SYS_TIMERFD_GETTIME => { if arg2 != 0 && user_buf_ok(arg2, 32) { unsafe { core::ptr::write_bytes(arg2 as *mut u8, 0, 32) }; } 0 },
+        SYS_TIMERFD_GETTIME => {
+            if arg2 == 0 || !user_buf_writable(arg2, 32) { -14 }
+            else { unsafe { core::ptr::write_bytes(arg2 as *mut u8, 0, 32) }; 0 }
+        },
         SYS_SOCKET => sys_socket(arg1, arg2, arg3),
         SYS_BIND => sys_bind(arg1, arg2, arg3),
         SYS_CONNECT => sys_connect(arg1, arg2, arg3),
@@ -2021,8 +2130,7 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
         SYS_GETSOCKOPT => sys_getsockopt(arg1, arg2, arg3, arg4, arg5),
         SYS_SENDTO => sys_sendto(arg1, arg2, arg3, arg4, arg5, arg6),
         SYS_RECVFROM => sys_recvfrom(arg1, arg2, arg3, arg4, arg5, arg6),
-        SYS_SENDMSG => sys_sendto(arg1, 0, 0, 0, 0, 0),
-        SYS_RECVMSG => sys_recvfrom(arg1, 0, 0, 0, 0, 0),
+        SYS_SENDMSG | SYS_RECVMSG => -38, // -ENOSYS : msghdr/iovec non implémenté
         SYS_SOCKETPAIR => -93,
         SYS_ACCEPT => -95,
         SYS_ACCEPT4 => -95,
@@ -2080,6 +2188,7 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
 
     // Écrire la valeur de retour dans le slot RAX.
     unsafe { set_gpr(gpr_ptr, SYS_RAX, ret as u64) };
+
 
     // J4-C coopératif : appliquer un switch demandé (wait4 -> enfant,
     // exit -> parent) ou un round-robin générique vers un Ready.

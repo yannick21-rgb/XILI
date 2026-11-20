@@ -117,11 +117,24 @@ irq_common:
     # rdi = &gpr_state (= RSP courant, pointe vers le bloc sauvé)
     mov %rsp, %rdi
     call handle_irq           # rax = next_rsp (switch ou non)
-    mov %rax, %rsp            # switch de pile vers la prochaine tâche
 
-    # --- Restauration des GPRs de la tâche suivante ---
-    # Ordre pop : rax (adresse la plus basse) → r15 (la plus haute)
-    # Revers du push : chaque pop dépile dans l'ordre inverse.
+    # Si handle_irq a créé une nouvelle tâche (next_rsp != 0), on change
+    # de pile puis on restaure ses GPRs comme pour le contexte courant.
+    # Si next_rsp = 0, pas de changement : on reste sur la pile courante
+    # et on restaure les 15 GPRs, puis on ajuste l'alignement pour que
+    # l'iretq (qui lit [rsp]=RIP) voie la vraie adresse de l'IPC.
+    test %rax, %rax
+    jz 1f                     # saut si next_rsp = 0
+
+    # Changement de tâche : rsp = next_rsp (la pile de la nouvelle tâche)
+    mov %rax, %rsp
+    jmp 1f                    # restaurer GPRs et dépiler le frame IRQ
+
+1:
+    # Pas de changement de tâche : restauration des 15 GPRs de la tâche courante.
+    # La pile contient : adresse de retour de call, puis 15 GPRs, puis
+    # error_code et vector (cadre d'IRQ). On fait les 15 popq pour restaurer
+    # les GPRs (l'ordre est l'inverse du save : rax → r15).
     popq %rax
     popq %rbx
     popq %rcx
@@ -138,8 +151,11 @@ irq_common:
     popq %r14
     popq %r15
 
-    # rsp → [vector][error_code][rip][cs][rflags] de la tâche suivante
-    add $16, %rsp             # retirer vector + error_code factice
+    # Après les 15 popq, rsp pointe sur [vector][error_code][rip][cs][rflags].
+    # Écarter les deux mots ajoutés par le stub pour que iretq lise rip.
+    add $16, %rsp
+
+2:
     iretq
 
 # --- Stub IRQ : même pattern que NOERR, mais → irq_common ---
@@ -190,6 +206,7 @@ IRQ 47   /* IRQ 15 (disque)         */
 .global syscall_stack
 syscall_stack:
     .skip 16384
+.global syscall_stack_top
 syscall_stack_top:
 
 /* Drapeaux pour J3.2 — syscall_entry lit SYSCALL_TEST_DONE
@@ -242,7 +259,7 @@ syscall_entry:
     movq %rsp, %rdi                  # rdi = gpr_ptr (arg de handle_syscall)
     addq $8, %rdi                    # sauter le dummy pour pointer sur rax
     call handle_syscall
-    addq $8, %rsp                    # retirer le dummy
+    addq $8, %rsp                     # retirer le dummy (call a déjà dépilé son retour)
 
     # Restore GPRs dans l'ordre inverse (rax → r15).
     # rcx = user RIP, r11 = user RFLAGS — utilisés par sysret/iretq.
@@ -283,6 +300,7 @@ ring0_return:
     # STAR[47:32] (KERNEL_DS=0x10) au lieu de STAR[63:48] (KERNEL_CS=0x38),
     # puis iretq #GP car le CS courant (0x10, segment données) n'est pas
     # un segment code. Contournement : jmp direct vers la fonction ring-0.
+    movq %r15, %rsp
     jmp *%rcx
 
 sysret_return:
@@ -299,10 +317,10 @@ sysret_return:
  *
  * Stack layout (iret pops from low to high address) :
  *   [rsp]    = rip   (user entry)
- *   [rsp+8]  = cs    (USER_CS | RPL=3 = 0x2B)
- *   [rsp+16] = rflags (IF=0 — pas d'IRQ pendant le test)
+ *   [rsp+8]  = cs    (USER_CS | RPL=3 = 0x33 — J7-B2, cf. tss.rs)
+ *   [rsp+16] = rflags (IF=1 — IRQ actifs en anneau 3, J7-B2)
  *   [rsp+24] = rsp   (user stack top)
- *   [rsp+32] = ss    (USER_DS | RPL=3 = 0x33)
+ *   [rsp+32] = ss    (USER_DS | RPL=3 = 0x2b)
  * ============================================================ */
 
 .global entry_ring3
@@ -310,7 +328,7 @@ entry_ring3:
     # Préparer la transition R0→R3 : CS/SS sont poussés pour iretq,
     # mais les segments data (DS/ES/FS/GS) doivent aussi être valides
     # en R3, sinon le CPU peut lever un #GP (GDT/LDT, index 0).
-    # J7-B2 : apres le swap GDT[5]/[6], USER_DS = 0x28 et USER_CS = 0x30.
+    # J7-B2 : USER_DS = 0x28 (entrée [5]), USER_CS = 0x30 (entrée [6]).
     movq $0x28, %rax           # USER_DS (DPL=3)
     movq %rax, %ds
     movq %rax, %es
@@ -319,10 +337,11 @@ entry_ring3:
 
     pushq $0x2b                      # User SS (0x28 | RPL=3)
     pushq %rsi                        # User RSP (stack top)
-    pushq $0x202                      # User RFLAGS (IF=1 — IRQ servis en R3)
+    pushq $0x202                      # User RFLAGS (IF=1 — voir note J7-B2)
     pushq $0x33                       # User CS (0x30 | RPL=3)
     pushq %rdi                        # User RIP (entry point)
     iretq
+
 
 /* ============================================================
  * resume_ring3 — stub de reprise d'une tache userland (J4-C)
@@ -345,7 +364,7 @@ entry_ring3:
 
 .global resume_ring3
 resume_ring3:
-    # Les segments data doivent etre valides en R3 (0x28 apres le swap).
+    # Les segments data doivent etre valides en R3 (J7-B2 : 0x28).
     movq $0x28, %rax
     movq %rax, %ds
     movq %rax, %es

@@ -46,8 +46,9 @@ fn flush_output() {
 
 pub unsafe fn mouse_byte(b: u8) {
     // Synchronisation : le 1er octet d'un paquet PS/2 a toujours le
-    // bit 3 (0x08) à 1. Un octet parasite décalerait durablement le
-    // regroupement en 3 et fausserait dx/dy (paquet lu à l'envers).
+    // bit 3 (0x08) à 1. Un octet parasite (ex: 0x00 laissé par la
+    // lecture de statut 0xE9) décalerait durablement le regroupement
+    // en 3 et fausserait dx/dy (paquet lu à l'envers).
     if MOUSE_IDX == 0 && (b & 0x08) == 0 {
         return;
     }
@@ -94,6 +95,9 @@ pub unsafe fn mouse_byte(b: u8) {
     if crate::fb::is_ready() && crate::fb::cursor_ready() {
         crate::fb::cursor_move(MOUSE_X, MOUSE_Y);
     }
+
+    // Événement evdev (IRQ-safe).
+    crate::input::evdev::push_mouse_event(dx, -dy, MOUSE_BUF[0] & 0x07);
 }
 
 /// Imprime un marqueur J7 (redondant avec `console::print`, désormais

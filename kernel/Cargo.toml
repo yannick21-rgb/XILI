@@ -8,3 +8,9 @@ name = "kernel"
 path = "src/main.rs"
 
 [dependencies]
+
+[features]
+default = []
+busybox-smoke = []
+ahci-driver = []
+ext2-exec = []

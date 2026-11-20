@@ -19,6 +19,8 @@ use core::cmp::min;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileType {
     Regular,
+    Ext2File,
+    Ext2Directory,
     CharDev,
     Directory,
     Pipe,
@@ -64,6 +66,7 @@ pub struct FileDesc {
  * ------------------------------------------------------------ */
 
 const MAX_FILES: usize = 64;
+const MAX_PROC_OPS: usize = 8;
 
 // NOTE (J3 hardening) : les tables VFS (`static mut`) restent en
 // `static mut`, et non en `UnsafeCell`. Le noyau est volontairement
@@ -75,6 +78,7 @@ const MAX_FILES: usize = 64;
 // le pattern adopté ; le durcissement se fera au niveau des ops de
 // fichiers quand le VFS sera multi-tâches (J4).
 static mut OPEN_FILES: [Option<FileDesc>; MAX_FILES] = [None; MAX_FILES];
+static mut ROOT_EXT2_MOUNTED: bool = false;
 
 /* ------------------------------------------------------------ *
  * Initialisation du VFS
@@ -83,6 +87,16 @@ static mut OPEN_FILES: [Option<FileDesc>; MAX_FILES] = [None; MAX_FILES];
 pub unsafe fn init() {
     crate::console::print(format_args!("vfs : pret\n"));
     init_dir_entries();
+}
+
+/// Monte le volume ext2 déjà initialisé comme racine du VFS.
+/// L'initrd reste disponible en repli pour les fichiers de démarrage.
+pub unsafe fn mount_ext2_root() -> Result<(), i64> {
+    if !crate::storage::ext2::is_ready() {
+        return Err(-19); // -ENODEV
+    }
+    ROOT_EXT2_MOUNTED = true;
+    Ok(())
 }
 
 /* ------------------------------------------------------------ *
@@ -102,6 +116,14 @@ pub unsafe fn lookup(name: &[u8]) -> Option<Inode> {
     };
 
     if path.is_empty() {
+        if ROOT_EXT2_MOUNTED {
+            return Some(Inode {
+                file_type: FileType::Ext2Directory,
+                minor: 2,
+                data: core::ptr::null(),
+                size: 0,
+            });
+        }
         return Some(Inode {
             file_type: FileType::Directory,
             minor: 0,
@@ -110,14 +132,21 @@ pub unsafe fn lookup(name: &[u8]) -> Option<Inode> {
         });
     }
 
-    // 1. Chercher dans l'initrd.
+    // Le montage ext2 fournit l'espace de noms racine; l'initrd reste
+    // accessible pour les fichiers absents du disque (init et secours).
+    if ROOT_EXT2_MOUNTED {
+        if let Some((ino, size, is_dir)) = crate::storage::ext2::lookup_path(path) {
+            return Some(Inode {
+                file_type: if is_dir { FileType::Ext2Directory } else { FileType::Ext2File },
+                minor: ino,
+                data: core::ptr::null(),
+                size,
+            });
+        }
+    }
+
     if let Some((data, size)) = initrd::find(path) {
-        return Some(Inode {
-            file_type: FileType::Regular,
-            minor: 0,
-            data,
-            size,
-        });
+        return Some(Inode { file_type: FileType::Regular, minor: 0, data, size });
     }
 
     // 2. /dev : inodes devices directs (pas de table CharDev/FileOps).
@@ -167,6 +196,15 @@ pub unsafe fn lookup(name: &[u8]) -> Option<Inode> {
         }
         b"pts" => {
             return Some(Inode { file_type: FileType::Directory, minor: 2, data: core::ptr::null(), size: 0 });
+        }
+        b"input" => {
+            return Some(Inode { file_type: FileType::Directory, minor: 3, data: core::ptr::null(), size: 0 });
+        }
+        b"input/event11" => {
+            return Some(Inode { file_type: FileType::CharDev, minor: 11, data: core::ptr::null(), size: 0 });
+        }
+        b"input/event12" => {
+            return Some(Inode { file_type: FileType::CharDev, minor: 12, data: core::ptr::null(), size: 0 });
         }
         _ => {}
     }
@@ -232,7 +270,7 @@ unsafe fn new_proc_file(
     read: fn(*const u8, usize, usize, *const FileDesc) -> usize,
 ) -> Inode {
     let mut slot = None;
-    for i in 0..PROC_OPS.len() {
+    for i in 0..MAX_PROC_OPS {
         if PROC_OPS[i].is_none() {
             slot = Some(i);
             break;
@@ -253,7 +291,7 @@ unsafe fn new_proc_file(
 
 unsafe fn proc_ops(minor: u32) -> Option<fn(*const u8, usize, usize, *const FileDesc) -> usize> {
     let idx = minor as usize;
-    if idx < PROC_OPS.len() {
+    if idx < MAX_PROC_OPS {
         PROC_OPS[idx]
     } else {
         None
@@ -402,7 +440,7 @@ fn proc_self_status_read(buf: *const u8, count: usize, _pos: usize, _fd: *const 
     let exe = crate::syscall::current_exe_name();
     let mut line = [0u8; 512];
     let mut n = 0usize;
-    let mut push = |line: &mut [u8], n: &mut usize, s: &[u8]| { for &b in s { if *n < line.len() { line[*n] = b; *n += 1; } } };
+    let push = |line: &mut [u8], n: &mut usize, s: &[u8]| { for &b in s { if *n < line.len() { line[*n] = b; *n += 1; } } };
     let mut num = [0u8; 20]; let mut ni = 0usize; let mut v = pid;
     if v == 0 { num[ni] = b'0'; ni += 1; } else { let mut tmp = [0u8; 20]; let mut ti = 0; while v > 0 { tmp[ti] = b'0' + (v % 10) as u8; v /= 10; ti += 1; } while ti > 0 { ti -= 1; num[ni] = tmp[ti]; ni += 1; } }
     push(&mut line, &mut n, b"Name:\t"); push(&mut line, &mut n, &exe);
@@ -442,6 +480,7 @@ pub struct Pipe {
 }
 
 static mut PIPES: [Option<Pipe>; 32] = [None; 32];
+const MAX_PIPES: usize = 32;
 static mut PIPE_COUNT: usize = 0;
 
 /// Crée un pipe anonyme et renvoie (read_fd, write_fd) ou None.
@@ -464,7 +503,7 @@ pub unsafe fn pipe() -> Option<(usize, usize)> {
     };
 
     let pipe_idx = PIPE_COUNT;
-    if pipe_idx >= PIPES.len() {
+    if pipe_idx >= MAX_PIPES {
         return None;
     }
     PIPE_COUNT += 1;
@@ -509,7 +548,8 @@ unsafe fn pipe_read(fd: usize, buf: *mut u8, count: usize) -> Result<usize, i64>
         None => return Err(-9),
     };
     let pipe_idx = file.inode.minor as usize;
-    let pipe = match unsafe { PIPES.get_mut(pipe_idx) } {
+    let pipes = unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PIPES).cast::<Option<Pipe>>(), MAX_PIPES) };
+    let pipe = match pipes.get_mut(pipe_idx) {
         Some(Some(ref mut p)) => p,
         _ => return Err(-19),
     };
@@ -541,7 +581,8 @@ unsafe fn pipe_write(fd: usize, buf: *const u8, count: usize) -> Result<usize, i
         None => return Err(-9),
     };
     let pipe_idx = file.inode.minor as usize;
-    let pipe = match unsafe { PIPES.get_mut(pipe_idx) } {
+    let pipes = unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PIPES).cast::<Option<Pipe>>(), MAX_PIPES) };
+    let pipe = match pipes.get_mut(pipe_idx) {
         Some(Some(ref mut p)) => p,
         _ => return Err(-19),
     };
@@ -566,7 +607,8 @@ unsafe fn pipe_close(fd: usize) {
         None => return,
     };
     let pipe_idx = file.inode.minor as usize;
-    if let Some(Some(ref mut pipe)) = unsafe { PIPES.get_mut(pipe_idx) } {
+    let pipes = unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PIPES).cast::<Option<Pipe>>(), MAX_PIPES) };
+    if let Some(Some(ref mut pipe)) = pipes.get_mut(pipe_idx) {
         if fd == file.inode.minor as usize % 2 {
             pipe.readers -= 1;
         } else {
@@ -614,8 +656,9 @@ unsafe fn alloc_fd(inode: Inode) -> Option<usize> {
 }
 
 pub unsafe fn epoll_create() -> Option<usize> {
+    let open_files = core::slice::from_raw_parts(core::ptr::addr_of!(OPEN_FILES).cast::<Option<FileDesc>>(), MAX_FILES);
     for i in 0..MAX_EPOLL {
-        if EPOLLS[i].count == 0 && OPEN_FILES.iter().all(|f| f.is_none() || f.as_ref().unwrap().inode.file_type != FileType::Epoll || f.as_ref().unwrap().inode.minor as usize != i) {
+        if EPOLLS[i].count == 0 && open_files.iter().all(|f| f.is_none() || f.as_ref().unwrap().inode.file_type != FileType::Epoll || f.as_ref().unwrap().inode.minor as usize != i) {
             EPOLLS[i] = EMPTY_EPOLL;
             return alloc_fd(Inode { file_type: FileType::Epoll, minor: i as u32, data: core::ptr::null(), size: 0 });
         }
@@ -623,22 +666,25 @@ pub unsafe fn epoll_create() -> Option<usize> {
     None
 }
 pub unsafe fn eventfd_create() -> Option<usize> {
+    let open_files = core::slice::from_raw_parts(core::ptr::addr_of!(OPEN_FILES).cast::<Option<FileDesc>>(), MAX_FILES);
     for i in 0..MAX_EVENTFD {
-        let used = OPEN_FILES.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::EventFd && fd.inode.minor as usize == i));
+        let used = open_files.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::EventFd && fd.inode.minor as usize == i));
         if !used { EVENTFDS[i] = 0; return alloc_fd(Inode { file_type: FileType::EventFd, minor: i as u32, data: core::ptr::null(), size: 0 }); }
     }
     None
 }
 pub unsafe fn signalfd_create(mask: u64) -> Option<usize> {
+    let open_files = core::slice::from_raw_parts(core::ptr::addr_of!(OPEN_FILES).cast::<Option<FileDesc>>(), MAX_FILES);
     for i in 0..MAX_SIGNALFD {
-        let used = OPEN_FILES.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::SignalFd && fd.inode.minor as usize == i));
+        let used = open_files.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::SignalFd && fd.inode.minor as usize == i));
         if !used { SIGNALFDS[i] = (mask, 0); return alloc_fd(Inode { file_type: FileType::SignalFd, minor: i as u32, data: core::ptr::null(), size: 0 }); }
     }
     None
 }
 pub unsafe fn timerfd_create() -> Option<usize> {
+    let open_files = core::slice::from_raw_parts(core::ptr::addr_of!(OPEN_FILES).cast::<Option<FileDesc>>(), MAX_FILES);
     for i in 0..MAX_TIMERFD {
-        let used = OPEN_FILES.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::TimerFd && fd.inode.minor as usize == i));
+        let used = open_files.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::TimerFd && fd.inode.minor as usize == i));
         if !used { TIMERFDS[i] = TimerFd { expiry: 0, interval: 0, expirations: 0 }; return alloc_fd(Inode { file_type: FileType::TimerFd, minor: i as u32, data: core::ptr::null(), size: 0 }); }
     }
     None
@@ -676,9 +722,9 @@ pub unsafe fn fd_ready(fd: usize) -> bool {
             let tf = TIMERFDS[f.inode.minor as usize];
             tf.expiry != 0 && crate::syscall::ko_ticks() >= tf.expiry
         }
-        FileType::Pipe => match PIPES.get(f.inode.minor as usize) { Some(Some(pp)) => pp.len > 0, _ => false },
+        FileType::Pipe => match core::slice::from_raw_parts(core::ptr::addr_of!(PIPES).cast::<Option<Pipe>>(), MAX_PIPES).get(f.inode.minor as usize) { Some(Some(pp)) => pp.len > 0, _ => false },
         FileType::UdpSocket => { let i = f.inode.minor as usize; UDP_SOCKS[i].rx_len > 0 }
-        FileType::Regular | FileType::CharDev | FileType::ProcFile => true,
+        FileType::Regular | FileType::Ext2File | FileType::CharDev | FileType::ProcFile => true,
         _ => false,
     }
 }
@@ -746,8 +792,9 @@ const EMPTY_UDP: UdpSock = UdpSock { bound_port: 0, peer_ip: [0; 4], peer_port: 
 static mut UDP_SOCKS: [UdpSock; MAX_UDP_SOCKS] = [EMPTY_UDP; MAX_UDP_SOCKS];
 
 pub unsafe fn socket_create() -> Option<usize> {
+    let open_files = core::slice::from_raw_parts(core::ptr::addr_of!(OPEN_FILES).cast::<Option<FileDesc>>(), MAX_FILES);
     for i in 0..MAX_UDP_SOCKS {
-        let used = OPEN_FILES.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::UdpSocket && fd.inode.minor as usize == i));
+        let used = open_files.iter().any(|f| matches!(f, Some(fd) if fd.inode.file_type == FileType::UdpSocket && fd.inode.minor as usize == i));
         if !used {
             UDP_SOCKS[i] = EMPTY_UDP;
             UDP_SOCKS[i].bound_port = 12345; // port éphémère par défaut
@@ -933,7 +980,7 @@ fn dev_pty_write(buf: *const u8, count: usize, _pos: usize, _fd: *const FileDesc
 
 fn char_dev_read(
     inode: &Inode,
-    buf: *const u8,
+    buf: *mut u8,
     count: usize,
     pos: usize,
     _fd: *const FileDesc,
@@ -945,6 +992,7 @@ fn char_dev_read(
         8 => dev_random_read(buf, count, pos, _fd),
         9 => dev_random_read(buf, count, pos, _fd),
         10 => dev_pty_read(buf, count, pos, _fd),
+        11 => char_dev_input_read(inode, buf as *mut crate::input::EvdevEvent, count, pos, _fd),
         _ => 0,
     }
 }
@@ -964,6 +1012,39 @@ fn char_dev_write(
         10 => dev_pty_write(buf, count, pos, _fd),
         _ => 0,
     }
+}
+
+/// Lecture d'un périphérique EVDEV, exposé sous /dev/input/event11.
+/// L'événement est lu depuis la lecture evdev du module `input`.
+fn char_dev_input_read(
+    inode: &Inode,
+    buf: *mut crate::input::EvdevEvent,
+    count: usize,
+    _pos: usize,
+    _fd: *const FileDesc,
+) -> usize {
+    // Choix du périphérique en lecture selon le minor du périphérique demandé :
+    //   minor 11 -> évènements clavier ( /dev/input/event11 )
+    //   minor 12 -> évènements souris ( /dev/input/event12 )
+    // On passe une tranche de la bonne longueur (le nom du périphérique est
+    // comparé sans tenir compte du padding nul dans `evdev_read`).
+    let device_name: &[u8] = if inode.minor == 12 {
+        b"mouse"
+    } else {
+        b"keyboard"
+    };
+    // `count` est en octets ; on calcule le nombre maximal d'événements.
+    if count < core::mem::size_of::<crate::input::EvdevEvent>() {
+        return 0;
+    }
+    let max_events = count / core::mem::size_of::<crate::input::EvdevEvent>();
+    let events = unsafe {
+        crate::input::evdev::evdev_read(
+            &device_name,
+            &mut *(core::slice::from_raw_parts_mut(buf, max_events) as *mut [crate::input::EvdevEvent]),
+        )
+    };
+    events
 }
 
 /* ------------------------------------------------------------ *
@@ -1087,8 +1168,17 @@ pub unsafe fn read(fd: usize, buf: *mut u8, count: usize) -> Result<usize, i64> 
             }
             Ok(n)
         }
+        FileType::Ext2File => {
+            let pos = file.pos;
+            if pos >= file.inode.size { return Ok(0); }
+            let n = unsafe { crate::storage::ext2::read_file_at(
+                file.inode.minor, pos, core::slice::from_raw_parts_mut(buf, count.min(file.inode.size - pos))
+            ) };
+            if let Some(ref mut f) = OPEN_FILES[fd] { f.pos = pos + n; }
+            Ok(n)
+        }
         FileType::CharDev => {
-            let n = unsafe { char_dev_read(&file.inode, buf, count, file.pos, file as *const FileDesc) };
+            let n = char_dev_read(&file.inode, buf, count, file.pos, file as *const FileDesc);
             if let Some(ref mut f) = OPEN_FILES[fd] {
                 f.pos += n;
             }
@@ -1096,13 +1186,13 @@ pub unsafe fn read(fd: usize, buf: *mut u8, count: usize) -> Result<usize, i64> 
         }
         FileType::ProcFile => {
             let ops = unsafe { proc_ops(file.inode.minor) }.ok_or(-19)?;
-            let n = unsafe { ops(buf as *const u8, count, file.pos, file as *const FileDesc) };
+            let n = ops(buf as *const u8, count, file.pos, file as *const FileDesc);
             if let Some(ref mut f) = OPEN_FILES[fd] {
                 f.pos += n;
             }
             Ok(n)
         }
-        FileType::Directory => Err(-21),
+        FileType::Directory | FileType::Ext2Directory => Err(-21),
         FileType::Pipe => unsafe { pipe_read(fd, buf, count) },
         FileType::EventFd => {
             if count < 8 { return Err(-22); }
@@ -1127,7 +1217,7 @@ pub unsafe fn read(fd: usize, buf: *mut u8, count: usize) -> Result<usize, i64> 
         FileType::TimerFd => {
             if count < 8 { return Err(-22); }
             let i = file.inode.minor as usize;
-            let mut tf = TIMERFDS[i];
+            let tf = TIMERFDS[i];
             if tf.expiry == 0 || crate::syscall::ko_ticks() < tf.expiry { return Ok(0); }
             // Expirations écoulées (au moins 1).
             let now = crate::syscall::ko_ticks();
@@ -1158,16 +1248,16 @@ pub unsafe fn write(fd: usize, buf: *const u8, count: usize) -> Result<usize, i6
     };
 
     match file.inode.file_type {
-        FileType::Regular => Err(-30),
+        FileType::Regular | FileType::Ext2File => Err(-30),
         FileType::CharDev => {
             let n =
-                unsafe { char_dev_write(&file.inode, buf, count, file.pos, file as *const FileDesc) };
+                char_dev_write(&file.inode, buf, count, file.pos, file as *const FileDesc);
             if let Some(ref mut f) = OPEN_FILES[fd] {
                 f.pos += n;
             }
             Ok(n)
         }
-        FileType::Directory => Err(-21),
+        FileType::Directory | FileType::Ext2Directory => Err(-21),
         FileType::Pipe => unsafe { pipe_write(fd, buf, count) },
         FileType::EventFd => {
             if count < 8 { return Err(-22); }
@@ -1220,7 +1310,7 @@ pub unsafe fn lseek(fd: usize, offset: i64, whence: u32) -> Result<i64, i64> {
 
     // Seuls les fichiers reguliers et les fichiers /proc sont seekable.
     match file.inode.file_type {
-        FileType::Regular | FileType::ProcFile => {}
+        FileType::Regular | FileType::Ext2File | FileType::ProcFile => {}
         _ => return Err(-29), // -ESPIPE
     }
 
@@ -1286,11 +1376,11 @@ pub struct DirEntry {
 pub unsafe fn readdir(path: &[u8]) -> Option<&'static [DirEntry]> {
     // /proc : les pseudo-fichiers exposes par le VFS.
     if path == b"proc" {
-        return Some(&PROC_DIR);
+        return Some(&*core::ptr::addr_of!(PROC_DIR));
     }
     // /dev : les peripheriques caracteres.
     if path == b"dev" {
-        return Some(&DEV_DIR);
+        return Some(&*core::ptr::addr_of!(DEV_DIR));
     }
     None
 }
@@ -1308,12 +1398,13 @@ static mut PROC_DIR: [DirEntry; 8] = [
 ];
 
 /// Entrées du répertoire `/dev`.
-static mut DEV_DIR: [DirEntry; 5] = [
+static mut DEV_DIR: [DirEntry; 6] = [
     DirEntry { ino: 10, name: [0; 64], name_len: 0, dtype: DT_CHR },
     DirEntry { ino: 11, name: [0; 64], name_len: 0, dtype: DT_CHR },
     DirEntry { ino: 12, name: [0; 64], name_len: 0, dtype: DT_CHR },
     DirEntry { ino: 13, name: [0; 64], name_len: 0, dtype: DT_CHR },
     DirEntry { ino: 14, name: [0; 64], name_len: 0, dtype: DT_CHR },
+    DirEntry { ino: 15, name: [0; 64], name_len: 0, dtype: DT_CHR },
 ];
 
 /// Initialise les noms des entrées de répertoire (appelé depuis `init`).
@@ -1332,6 +1423,7 @@ pub unsafe fn init_dir_entries() {
     set_name(&mut DEV_DIR[2], b"random");
     set_name(&mut DEV_DIR[3], b"tty");
     set_name(&mut DEV_DIR[4], b"console");
+    set_name(&mut DEV_DIR[5], b"input/event11");
 }
 
 unsafe fn set_name(entry: &mut DirEntry, name: &[u8]) {
@@ -1353,45 +1445,77 @@ pub unsafe fn getdents64(fd: usize, buf: *mut u8, count: usize) -> Result<usize,
         Some(ref f) => *f,
         None => return Err(-9),
     };
+    if file.inode.file_type == FileType::Ext2Directory {
+        let mut written = 0usize;
+        let mut pos = file.pos;
+        loop {
+            let entry = match crate::storage::ext2::read_dir_entry(file.inode.minor, pos)? {
+                Some(entry) => entry,
+                None => break,
+            };
+            let reclen = (19 + entry.name_len + 1 + 7) & !7;
+            if written + reclen > count {
+                if written == 0 { return Err(-22); }
+                break;
+            }
+            let dst = buf.add(written);
+            core::ptr::write_bytes(dst, 0, reclen);
+            core::ptr::write_unaligned(dst as *mut u64, entry.inode as u64);
+            core::ptr::write_unaligned(dst.add(8) as *mut i64, entry.next_offset as i64);
+            core::ptr::write_unaligned(dst.add(16) as *mut u16, reclen as u16);
+            *dst.add(18) = match entry.file_type {
+                1 => DT_REG,
+                2 => DT_DIR,
+                3 | 4 => DT_CHR,
+                _ => DT_UNKNOWN,
+            };
+            core::ptr::copy_nonoverlapping(entry.name.as_ptr(), dst.add(19), entry.name_len);
+            *dst.add(19 + entry.name_len) = 0;
+            written += reclen;
+            pos = entry.next_offset;
+        }
+        if let Some(ref mut open_file) = OPEN_FILES[fd] { open_file.pos = pos; }
+        return Ok(written);
+    }
+
     if file.inode.file_type != FileType::Directory {
         return Err(-20); // -ENOTDIR
     }
 
-    // Le chemin du répertoire est stocké dans `data` (pointeur noyau).
-    // On retrouve le nom via une table fixe : /proc ou /dev.
-    let path: &[u8] = if file.inode.minor == 0 { b"proc" } else { b"dev" };
+    // Les pseudo-répertoires gardent une liste en mémoire.
+    let path: &[u8] = match file.inode.minor {
+        0 => b"proc",
+        1 => b"dev",
+        _ => return Err(-2),
+    };
     let entries = match readdir(path) {
         Some(e) => e,
         None => return Err(-2), // -ENOENT
     };
 
     let mut written: usize = 0;
-    let mut ino: u64 = 0;
+    let mut index = file.pos;
 
-    for entry in entries.iter() {
+    for entry in entries.iter().skip(index) {
         if entry.name_len == 0 {
             continue;
         }
-        // Reclen = 19 (champs) + nom + NUL, arrondi à 8.
         let reclen = ((19 + entry.name_len + 1 + 7) & !7) as u16;
         if written + reclen as usize > count {
+            if written == 0 { return Err(-22); }
             break;
         }
-
-        let base = buf.add(written) as *mut Dirent64;
-        (*base).d_ino = entry.ino;
-        (*base).d_off = (written + reclen as usize) as i64;
-        (*base).d_reclen = reclen;
-        (*base).d_type = entry.dtype;
-
-        let name_dst = buf.add(written + 19);
-        core::ptr::copy_nonoverlapping(entry.name.as_ptr(), name_dst, entry.name_len);
-        *name_dst.add(entry.name_len) = 0;
-
+        let dst = buf.add(written);
+        core::ptr::write_bytes(dst, 0, reclen as usize);
+        core::ptr::write_unaligned(dst as *mut u64, entry.ino);
+        core::ptr::write_unaligned(dst.add(8) as *mut i64, (index + 1) as i64);
+        core::ptr::write_unaligned(dst.add(16) as *mut u16, reclen);
+        *dst.add(18) = entry.dtype;
+        core::ptr::copy_nonoverlapping(entry.name.as_ptr(), dst.add(19), entry.name_len);
+        *dst.add(19 + entry.name_len) = 0;
         written += reclen as usize;
-        ino += 1;
+        index += 1;
     }
-
-    let _ = ino;
+    if let Some(ref mut open_file) = OPEN_FILES[fd] { open_file.pos = index; }
     Ok(written)
 }

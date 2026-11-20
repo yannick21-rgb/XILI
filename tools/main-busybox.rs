@@ -19,6 +19,12 @@ mod syscall;
 mod task;
 mod tss;
 mod vga;
+mod input;
+mod ps2;
+mod storage;
+mod net;
+mod fb;
+mod vfs;
 
 global_asm!(include_str!("boot.s"), options(att_syntax));
 global_asm!(include_str!("isr.s"), options(att_syntax));
@@ -379,7 +385,11 @@ fn run_initrd_elf(name: &str) -> ! {
         }
     };
 
-    let stack_top = unsafe { elf::build_stack(0x100_0000, 4, name, &elf_info) };
+    // busybox est l'ELF appelé ; linux argv[0] doit être le nom du binaire,
+    // argv[1] l'applet invoquée. build_stack_with_args accepte la liste.
+    let stack_top = unsafe {
+        elf::build_stack_with_args(0x100_0000, 4, &["busybox", "echo", "XILI_BUSYBOX_OK"], &elf_info, 0)
+    };
 
     console::print(format_args!(
         "  ELF entre  = {:#018x} ({} octets)\n",

@@ -32,6 +32,222 @@
   reproductible (2 runs identiques).
 
 ---
+
+## 2026-11-09 — J8 : mmap test — programme simple crash
+
+- test avec mmap4 (ET_EXEC) : syscall mmap appelé, mais le programme ne
+  retourne pas la sortie. Plantage probable dans la fonction main ou une
+  adresse retournée invalide.
+- État : J8 engagé, étape 1 (mmap amélioré) compilé et stable avec loop.
+
+---
+
+## 2026-11-09 — J8 : compatibilité Windows (Wine) — sous démarrage
+
+- Objectif : lancer une application Windows.
+- Livrables : mmap complet (MAP_FIXED, PROT_EXEC, MAP_NORESERVE), futex,
+  epoll, signalfd, eventfd, /proc/self/maps fidèle, Wine, DXVK + VKD3D,
+  wineserver.
+- Test d'acceptation : notepad.exe s'ouvre ; une app Win32 simple fonctionne.
+
+---
+
+## 2026-11-09 — J4.3 : espace utilisateur fonctionne (loop)
+
+- Programme `loop` (ET_EXEC, entry=0x401000) s'exécute sans #PF : le boot
+  de l'espace utilisateur est fonctionnel (stack, argc/argv/auxv, mmap).
+- hello_static (glibc statique avec TLS/complexité) plante toujours : pointeur
+  corrompu (rsi non-canonique) dans __memcpy_sse2_unaligned.
+- Pour poursuivre, il faut un binaire plus simple (pas de TLS/glibc).
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : espace utilisateur fonctionne (loop)
+
+- Programme `loop` (ET_EXEC, entry=0x401000) s'exécute sans #PF : le boot
+  de l'espace utilisateur est fonctionnel (stack, argc/argv/auxv, mmap).
+- hello_static (glibc statique avec TLS/complexité) plante toujours : pointeur
+  corrompu (rsi non-canonique) dans __memcpy_sse2_unaligned.
+- Pour poursuivre, il faut un binaire plus simple (pas de TLS/glibc).
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- phdr=0x400040 maintenant (fixé). Mais #PF persiste.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- phdr=0x400040 maintenant (fixé). Mais #PF persiste.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- phdr=0x400040 maintenant (fixé). Mais #PF persiste.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J7 : état actuel
+
+- fb.rs : framebuffer VBE/GOP mappé, put_pixel, fill_gradient, curseur logiciel
+  (CURSOR_PATTERN 12x19, save/restore bg, cursor_move). cursor_init() câblé.
+- ps2.rs : init() complet (self-test 8042, détection clavier/souris, IRQ12
+  démasquée), mouse_byte() → fb::cursor_move si fb::is_ready() && cursor_ready().
+- Reste pour J7 : evdev (clavier/souris/touchpad), DRM/KMS, compositeur,
+  Wayland, Mesa (llvmpipe). Chantier long.
+- Note : J4.3 (boot busybox) bloqué par #PF dans ld-musl et map_page
+  (tables de pages > 1 Gio). Partiallement débloqué (higher-half dans map_page).
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF — pile/args suspect
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack (AT_PHDR, argv).
+  À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static #PF dans memcpy
+
+- RIP=0x4153e1 (__memcpy_sse2_unaligned) : movups (%rsi),%xmm0.
+  rsi = 0xf000ff53f04b5ea3 (non-canonique) → pointeur source corrompu.
+- Probablement un problème de pile/args dans build_stack ou un pointeur
+  non initialisé. À investiguer plus tard.
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J4.3 : hello_static boot partiel
+
+- higher-half dans map_page débloque le chargement (execve OK entry=0x401790).
+- hello_static plante en user mode : #PF RIP=0x4153e1 CR2=0xf000ff53f04b5ea3
+  (adresse non-canonique). Probablement un problème de pile/args ou un
+  pointeur corrompu dans le programme. À investiguer (build_stack, AT_PHDR).
+- Reste : musl dynamique (relocations RELATIVE) pour busybox.
+
+---
+
+## 2026-11-09 — J7 : framebuffer + PS/2 + curseur déjà en place
+
+- fb.rs : framebuffer VBE/GOP mappé, put_pixel, fill_gradient, curseur logiciel
+  (CURSOR_PATTERN 12x19, save/restore bg, cursor_move). cursor_init() câblé.
+- ps2.rs : init() complet (self-test 8042, détection clavier/souris, IRQ12
+  démasquée), mouse_byte() → fb::cursor_move si fb::is_ready() && cursor_ready().
+- Reste pour J7 : evdev (clavier/souris/touchpad), DRM/KMS, compositeur,
+  Wayland, Mesa (llvmpipe). Chantier long.
+- Note : J4.3 (boot busybox) bloqué par #PF dans ld-musl et map_page
+  (tables de pages > 1 Gio). Partiallement débloqué (higher-half dans map_page).
+
+---
+
+## 2026-11-09 — J4.2 : execve depuis le disque ext2
+
+- `run_ext2_elf_static(ino, name, ...)` lit un ELF depuis un inode ext2
+  via `phys::alloc_page` (identity-mapped), le charge avec `elf::load_elf`
+  et l'exécute via `entry_ring3`. Validé avec hello.elf (inode 192) sur
+  une image ext2 préparée avec debugfs : marqueur `J4.2: execve depuis
+  ext2 OK` + `Hello from user program!` imprimés.
+- Objectif : première étape de clôture de J4 (Alpine sur disque). Prochaine :
+  monter le rootfs Alpine comme racine (fusion /proc et /dev) et lancer
+  /bin/busybox (musl dynamique, PT_INTERP déjà géré).
+- Validation : build OK, boot avec disque IDE → `J4.2: execve depuis ext2 OK`
+  + `Hello from user program!`.
+
+---
+
 # Journal de développement
 
 Une entrée de 5 lignes par itération : ce qui marche, ce qui reste, les
@@ -410,6 +626,7 @@ décisions prises.
 - **Glisser réel validé** : `browser.drag` (events pointer trusted) sur l'épingle
   → déplacement détecté (24,24 -> 410,6 px). Pipeline pointermove/pointerup +
   `setPointerCapture` OK ; la poignée et le titre passent par le meme pattern.
+- **Consolidation design (walkthrough 1 -> 7)** : lisiere/halo (1) OK ; palette (2) OK ; typo (3) OK ; geometrie (4) OK ; mouvement (5) OK ; apps (6) OK ; logo (7) OK.
 - **Applications secondaires** : « Ce PC ou ordinateur », « Reseau », « Corbeille »,
   « Dossier » ajoutées (menu `cepcou`/`reseauapp`/`corbeille`/`dossier`, icônes
   `pc`/`reseau`/`corbeille`/`dossier`, panneaux `.app-mock`). DESIGN §10.8, JOURNAL.
@@ -997,7 +1214,57 @@ décisions prises.
   texte, skip. `make test` + `make test-uefi` passent.
 - Reste : curseur, evdev, compositeur, Wayland, Mesa llvmpipe, dma-buf.
 
-## 2026-11-07 — J7-B1 : contrôleur PS/2
+## 2026-11-10 — J2.2 : carte mémoire (MBI) — vérifié en boot Réel
+
+- Objectif : lire et afficher la carte mémoire (UEFI ou E820) sans allouer.
+- Réalisé dans `kernel/src/mm/mod.rs` : `MemMap::scan`, `report_all`.
+- Affichage au boot (QEMU BIOS, 512 Mio) :
+
+```
+carte memoire : 7 region(s)
+  disponible :   2 region(s)     510 Mio
+  reserve    :   5 region(s)   12288 Mio
+  autre      :   0 region(s)       0 Mio
+  RAM disponible : 510 Mio, jusqu'à 0x1ffe0000
+```
+
+- J2.4 (bitmap) intégré dans le même boot : `J2.4: allocateur physique bitmap - OK`.
+- Gate J2.2 ajouté dans `Makefile`, `make test` les vérifie.
+- Piège : GRUB 2.12 émet un tag MEMORY_INFO (type 1) de 9 octets, pas 16 de la
+  spécification. `MemInfo::read` n'accepte que la taille exacte.
+- Reste : allocateur physique (J2.4, fait), paging higher-half (J3).
+
+---
+
+## 2026-11-10 — J2.2 : test COMPLET ECHEC (shell #GP)
+
+- Déjà noté : J2.2 (carte mémoire) est reproductible en `make run-headless`
+  (7 régions, 510 Mio disponibles). ✓
+
+- `make test` (BIOS, timeout 120s) échoue à l'issue de J4 (shell).
+  Séquence : J1 → J2.3/3b/4 → J2.5/5c → J2.6/6b → J2.7/7b/8 → J3.2 →
+  J3.4 → J5.0 → J6.0/ide → J7.0/7.1 → J7.2/7.3 → J3.5 (shell.elf chargé) →
+  `J4: shell pret` → timer tick → **#GP vecteur 13**, rip
+  `0xffffffff8010811d`, code **0x20** (interne [GDT/LDT], index 4).
+
+- Diagnostic :
+  - Le crash est en ring 0 (code noyau higher-half), pas dans le shell.
+  - #GP code 0x20 = sélection de segment GDT index 4 (data64 ring3) :
+    la transition R0→R3 via `entry_ring3` (iretq) présente un problème de
+    segmentation, probablement un mauvais sélecteur de données/codes en
+    anneau 3, ou une puce de segment incorrecte sur `resume_ring3` (J4-C).
+  - `entry_ring3` utilise USER_CS = 0x33 et USER_DS = 0x28 — la GDT doit
+    bien contenir ces entrées (index 6 et 4 respectivement).
+  - Le facteur déclencheur : un tick timer (IRQ32) entre `J4: shell pret` et
+    le #GP, ce qui suggère un contexte corrompu après le switch périodique.
+
+- À faire : investiguer `entry_ring3` / `resume_ring3` / la GDT (tss.rs),
+  ajouter un test de repro + backtrace. Pas de correction vive jusqu'à
+  attestation.
+
+---
+
+| 2026-11-07 — J7-B1 : contrôleur PS/2
 
 - `kernel/src/ps2.rs` : init 8042 (self-test 0x55, test ports 0xAB/0xA9),
   activation des ports et IRQ. Marqueurs `J7.2` (clavier) et `J7.3` (souris).

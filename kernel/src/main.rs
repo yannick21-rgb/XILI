@@ -19,6 +19,8 @@
 #![no_main]
 
 use core::arch::{asm, global_asm};
+
+static mut EXT2_BOOT_OK: bool = false;
 use core::panic::PanicInfo;
 
 mod console;
@@ -41,6 +43,7 @@ mod task;
 mod tss;
 mod vga;
 mod vfs;
+mod input;
 
 global_asm!(include_str!("boot.s"), options(att_syntax));
 global_asm!(include_str!("isr.s"), options(att_syntax));
@@ -168,36 +171,11 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     unsafe { mm::report_all(mbi) };
     // --------------------------------------------------------------------
 
-    // --- J2.4 : allocateur physique bitmap --------------------------------
-    //
-    // Le bitmap est construit à partir de la carte MBI, puis testé
-    // en boucle : 100 Mio de pages sont allouées puis libérées ; le
-    // compteur de pages libres doit revenir exactement à la valeur
-    // initiale.
-    //
-    // L'allocateur n'est pas appelé depuis les IRQ (AI-WORKFLOW §6) : il
-    // n'y a pas encore d'interruptions, et l'allocation reste
-    // sédentaire.
-    //
-    // IMPORTANT : phys::init DOIT précéder paging::build car build()
-    // alloue maintenant les PT de l'identity map en 4 Kio via alloc_page.
+
+    // Initialiser l'allocateur avant les tables de pages : le mapping
+    // identity de 1 Gio est encore fourni par boot.s, donc le bitmap et la
+    // MBI restent accessibles. paging::build() alloue 512 tables PT.
     unsafe { mm::phys::init(mbi) };
-    let free0 = mm::phys::free_pages();
-    let used0 = mm::phys::used_pages();
-    console::print(format_args!(
-        "allocateur physique : bitmap (page 4 Kio, {} libres / {} totales)\n",
-        free0, mm::phys::total_pages()
-    ));
-    let phys_ok = unsafe { mm::phys::test() };
-    console::print(format_args!(
-        "J2.4: allocateur physique bitmap - {} (libre {} -> {} pages)\n",
-        if phys_ok { "OK" } else { "ECHEC" },
-        free0, mm::phys::free_pages()
-    ));
-    console::print(format_args!(
-        "  reserve : {} pages (noyau + MBI + bitmap)\n", used0
-    ));
-    // --------------------------------------------------------------------
 
     // --- J2.3 : tables de pages 4 niveaux --------------------------------
     //
@@ -209,6 +187,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // redémarre et le marqueur J2.3 n'apparait pas.
 
     let tables = mm::paging::build();
+    console::print(format_args!("[DEBUG] build() done, pml4={:#018x}\n", tables.pml4()));
     mm::paging::report(&tables);
     unsafe { mm::paging::load(tables.pml4()) };
 
@@ -239,6 +218,35 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     ));
     // -------------------------------------------------------------------
     console::print(format_args!("{}\n", J23_MARKER));
+
+    // --- J2.4 : allocateur physique bitmap --------------------------------
+    // Le bitmap est construit à partir de la carte MBI, puis testé
+    // en boucle : 100 Mio de pages sont allouées puis libérées ; le
+    // compteur de pages libres doit revenir exactement à la valeur
+    // initiale.
+    //
+    // L'allocateur n'est pas appelé depuis les IRQ (AI-WORKFLOW §6) : il
+    // n'y a pas encore d'interruptions, et l'allocation reste
+    // sédentaire.
+    //
+    // phys::init a été exécuté juste avant paging::build : ses 512 tables
+    // PT sont donc déjà comptabilisées comme utilisées dans le bitmap.
+    let free0 = mm::phys::free_pages();
+    let used0 = mm::phys::used_pages();
+    console::print(format_args!(
+        "allocateur physique : bitmap (page 4 Kio, {} libres / {}totales)\n",
+        free0, mm::phys::total_pages()
+    ));
+    let phys_ok = unsafe { mm::phys::test() };
+    console::print(format_args!(
+        "J2.4: allocateur physique bitmap - {} (libre {} -> {} pages)\n",
+        if phys_ok { "OK" } else { "ECHEC" }, free0, mm::phys::free_pages()
+    ));
+    console::print(format_args!(
+        "  reserve : {} pages (noyau + MBI + bitmap)\n", used0
+    ));
+    // --------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     // --- J2.5 : IDT / exceptions ---------------------------------
     //
@@ -364,17 +372,28 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     ));
 
     // --- J3.5 : INITRD (archive cpio newc) -----------------------------
-    static INITRD_ARCHIVE: &[u8] = include_bytes!("../../assets/initrd.cpio");
+    static INITRD_ARCHIVE: &[u8] = include_bytes!(env!("XILI_INITRD"));
     crate::initrd::init(INITRD_ARCHIVE);
 
-    #[repr(C, align(16))]
+    #[repr(C, align(4096))]
     struct AlignedStack([u8; 8192]);
     static mut RING3_STACK: AlignedStack = AlignedStack([0; 8192]);
-    let user_stack = core::ptr::addr_of!(RING3_STACK) as u64;
-    let user_stack_top = user_stack + 8192;
+    let stack_backing = core::ptr::addr_of!(RING3_STACK) as u64;
+    let stack_phys = stack_backing - mm::paging::HIGHER_HALF;
+    const USER_STACK_BASE: u64 = 0x0000_7fff_ffff_d000;
+    let user_stack_top = USER_STACK_BASE + 8192;
+    for page in 0..2u64 {
+        unsafe {
+            mm::paging::map_page(
+                USER_STACK_BASE + page * 4096,
+                stack_phys + page * 4096,
+                mm::paging::PRESENT | mm::paging::WRITABLE | mm::paging::USER | mm::paging::NOEXEC,
+            );
+        }
+    }
     console::print(format_args!(
-        "  user stack = {:#018x} (top = {:#018x})\n",
-        user_stack as u64, user_stack_top as u64
+        "  user stack = {:#018x} (phys = {:#x}, top = {:#018x})\n",
+        USER_STACK_BASE, stack_phys, user_stack_top
     ));
     console::print(format_args!("  entree R3: iretq -> CS=0x2B SS=0x33\n"));
 
@@ -417,6 +436,12 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         let ext2_ok = unsafe { crate::storage::ext2::init() };
         if ext2_ok {
             console::print(format_args!("J6.2: ext2 OK\n"));
+            if unsafe { crate::vfs::mount_ext2_root() }.is_ok() {
+                console::print(format_args!("J6.2b: ext2 montee comme racine VFS\n"));
+            } else {
+                console::print(format_args!("J6.2b: echec montage racine ext2\n"));
+            }
+            unsafe { EXT2_BOOT_OK = true; }
             unsafe { crate::storage::ext2::list_dir(2) };
             let mut fbuf = [0u8; 64];
             let n = unsafe { crate::storage::ext2::read_file(12, &mut fbuf) };
@@ -425,6 +450,46 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                 crate::serial::write_byte(fbuf[i]);
             }
             crate::serial::write_byte(b'\n');
+            if let Some(file) = unsafe { crate::vfs::lookup(b"/hello.txt") } {
+                if file.file_type == crate::vfs::FileType::Ext2File {
+                    if let Some(fd) = unsafe { crate::vfs::open(file, None) } {
+                        let mut vfs_buf = [0u8; 64];
+                        let got = unsafe { crate::vfs::read(fd, vfs_buf.as_mut_ptr(), vfs_buf.len()) }
+                            .unwrap_or(0);
+                        unsafe { crate::vfs::close(fd) };
+                        if vfs_buf[..got].starts_with(b"hello from ext2 disk") {
+                            console::print(format_args!("J6.3: ext2 VFS lookup/read OK\n"));
+                        } else {
+                            console::print(format_args!("J6.3: ext2 VFS contenu inattendu\n"));
+                        }
+                    }
+                }
+            }
+            if let Some(root) = unsafe { crate::vfs::lookup(b"/") } {
+                if root.file_type == crate::vfs::FileType::Ext2Directory {
+                    if let Some(fd) = unsafe { crate::vfs::open(root, None) } {
+                        let mut dirbuf = [0u8; 512];
+                        let got = unsafe { crate::vfs::getdents64(fd, dirbuf.as_mut_ptr(), dirbuf.len()) }
+                            .unwrap_or(0);
+                        let mut offset = 0usize;
+                        let mut found_hello = false;
+                        while offset + 19 <= got {
+                            let reclen = u16::from_ne_bytes([dirbuf[offset + 16], dirbuf[offset + 17]]) as usize;
+                            if reclen < 20 || offset + reclen > got { break; }
+                            if dirbuf[offset + 19..offset + reclen].starts_with(b"hello.txt\0") {
+                                found_hello = true;
+                            }
+                            offset += reclen;
+                        }
+                        unsafe { crate::vfs::close(fd) };
+                        if found_hello {
+                            console::print(format_args!("J6.4: ext2 getdents64 OK\n"));
+                        } else {
+                            console::print(format_args!("J6.4: ext2 getdents64 entree absente\n"));
+                        }
+                    }
+                }
+            }
             // J6-C : écriture — créer xili.txt puis le relire.
             let data = b"ecrit par xili\n";
             let new_ino = unsafe { crate::storage::ext2_write::create_file(b"xili.txt", data) };
@@ -445,12 +510,19 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         console::print(format_args!("J6.1: IDE absent\n"));
     }
 
+    #[cfg(feature = "ahci-driver")]
+    if unsafe { crate::storage::ahci::init() } {
+        console::print(format_args!("J6.3: AHCI OK\n"));
+    }
+
+    // Flag pour booter depuis le disque ext2 si present.
     // J7 : framebuffer VBE (via GRUB, mode gfxpayload=keep).
     console::print(format_args!("J7.0: graphics pret\n"));
     let _fb_ok = unsafe { crate::fb::init(mbi) };
     if _fb_ok {
         console::print(format_args!("J7.1: framebuffer OK\n"));
         unsafe { crate::fb::cursor_init() };
+        console::print(format_args!("J7.6: curseur OK\n"));
     } else {
         console::print(format_args!("J7.1: framebuffer absent ou echec\n"));
     }
@@ -459,12 +531,158 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     let (kb_ok, mouse_ok) = unsafe { crate::ps2::init() };
     let _ = (kb_ok, mouse_ok);
 
-    unsafe { crate::syscall::set_current_exe(b"shell.elf") };
-    // Lance shell.elf depuis l'initrd (J3 final : premier shell utilisateur).
-    run_initrd_elf("shell.elf", user_stack_top)
+    // J7-B3 : crée et enregistre les périphériques evdev (clavier, souris).
+    {
+        let mut kb_name = [0u8; 32];
+        kb_name[.."keyboard".len()].copy_from_slice(b"keyboard");
+        let mut mouse_name = [0u8; 32];
+        mouse_name[.."mouse".len()].copy_from_slice(b"mouse");
+        if let Err(e) = crate::input::evdev::evdev_register(crate::input::evdev::DeviceInfo {
+            name: kb_name,
+            device_type: crate::input::evdev::DeviceType::Keyboard,
+            reader: crate::input::EvdevReader::new(),
+        }) {
+            console::print(format_args!("evdev: Keyboard register: {e}\n"));
+        }
+        if let Err(e) = crate::input::evdev::evdev_register(crate::input::evdev::DeviceInfo {
+            name: mouse_name,
+            device_type: crate::input::evdev::DeviceType::Mouse,
+            reader: crate::input::EvdevReader::new(),
+        }) {
+            console::print(format_args!("evdev: Mouse register: {e}\n"));
+        }
+    }
+
+        #[cfg(feature = "ext2-exec")]
+        if unsafe { EXT2_BOOT_OK } {
+            if let Some((ino, _, is_dir)) = unsafe { crate::storage::ext2::lookup_path(b"shell.elf") } {
+                if !is_dir {
+                    run_ext2_elf_static(ino, None, "shell.elf", user_stack_top);
+                }
+            }
+        }
+
+        // Si XILI_USERLAND est défini (ex: XILI_USERLAND=ls), on lance ce
+        // programme à la place de shell.elf — utilisé par la porte d'acceptation
+        // du même nom. Sinon on lance le shell interactif.
+        let userland = match option_env!("XILI_USERLAND") {
+            Some(s) if !s.is_empty() => Some(s),
+            _ => None,
+        };
+        if let Some(userland) = userland {
+            run_initrd_elf(userland, user_stack_top);
+        } else {
+            #[cfg(feature = "busybox-smoke")]
+            run_initrd_elf_with_args(
+                "busybox",
+                &["busybox", "sh", "-c", "echo XILI_BUSYBOX_SH_OK"],
+                user_stack_top,
+            );
+            #[cfg(not(feature = "busybox-smoke"))]
+            run_initrd_elf("shell.elf", user_stack_top);
+        }
+    }
+
+#[cfg(feature = "ext2-exec")]
+fn read_ext2_inode(ino: u32) -> Option<(*mut u8, usize)> {
+    // Lire la taille du fichier depuis l'inode.
+    let mut inode_buf = [0u8; 256];
+    unsafe {
+        if !crate::storage::ext2::read_inode(ino, &mut inode_buf) {
+            return None;
+        }
+    }
+    let size = crate::storage::ext2::read_u32(&inode_buf, crate::storage::ext2::INO_SIZE) as usize;
+    console::print(format_args!("J4.2: inode {} size={}\n", ino, size));
+    if size == 0 { return None; }
+    let buf_size = size + 4096;
+    let first = crate::mm::phys::alloc_page()?;
+    let buf = first as *mut u8;
+    let pages = (buf_size + 4095) / 4096;
+    for _ in 1..pages {
+        let _ = crate::mm::phys::alloc_page();
+    }
+    let n = unsafe { crate::storage::ext2::read_file(ino, core::slice::from_raw_parts_mut(buf, buf_size)) };
+    console::print(format_args!("J4.2: read_file n={}\n", n));
+    if n == 0 { return None; }
+    Some((buf, n))
+}
+
+#[cfg(feature = "ext2-exec")]
+fn run_ext2_elf_static(prog_ino: u32, interp_ino: Option<u32>, name: &str, user_stack_top: u64) -> ! {
+    console::print(format_args!("J4.2: chargement de '{}' depuis ext2 (inode {})...\n", name, prog_ino));
+    let (buf, n) = match read_ext2_inode(prog_ino) {
+        Some(v) => v,
+        None => {
+            console::print(format_args!("J4.2: ECHEC — lecture vide\n"));
+            loop { unsafe { asm!("hlt") } }
+        }
+    };
+    console::print(format_args!("J4.2: load_elf...\n"));
+    let elf_data = unsafe { core::slice::from_raw_parts(buf, n) };
+    let elf_info = match unsafe { elf::load_elf(elf_data) } {
+        Some(info) => info,
+        None => {
+            console::print(format_args!("J4.2: ECHEC — ELF invalide\n"));
+            loop { unsafe { asm!("hlt") } }
+        }
+    };
+
+    let (entry, stack_top) = if elf_info.interp_name_len > 0 {
+        let interp_name = &elf_info.interp_name[..elf_info.interp_name_len];
+        let interp_str = core::str::from_utf8(interp_name).unwrap_or("<inv>");
+        console::print(format_args!("  interpreteur : '{}' (PT_INTERP)\n", interp_str));
+
+        // Lire l'interpreteur depuis le disque (inode fourni) ou depuis l'initrd.
+        let (idata, isize_) = if let Some(ii) = interp_ino {
+            match read_ext2_inode(ii) {
+                Some((b, sz)) => (b as *const u8, sz),
+                None => {
+                    console::print(format_args!("J4.2: ECHEC — interpreteur introuvable sur disque\n"));
+                    loop { unsafe { asm!("hlt") } }
+                }
+            }
+        } else {
+            match crate::initrd::find(interp_name) {
+                Some(v) => (v.0, v.1),
+                None => {
+                    console::print(format_args!("J4.2: ECHEC — interpreteur '{}' introuvable\n", interp_str));
+                    loop { unsafe { asm!("hlt") } }
+                }
+            }
+        };
+        let idata_slice = unsafe { core::slice::from_raw_parts(idata, isize_) };
+        let interp_info = match unsafe { elf::load_elf(idata_slice) } {
+            Some(info) => info,
+            None => {
+                console::print(format_args!("J4.2: ECHEC — interpreteur ELF invalide\n"));
+                loop { unsafe { asm!("hlt") } }
+            }
+        };
+        let interp_base = interp_info.load_base;
+        let sp = unsafe { elf::build_stack(user_stack_top, 4, name, &elf_info, interp_base) };
+        (interp_info.entry, sp)
+    } else {
+        let sp = unsafe { elf::build_stack(user_stack_top, 4, name, &elf_info, 0) };
+        (elf_info.entry, sp)
+    };
+
+    console::print(format_args!("J4.2: execve depuis ext2 OK — entry={:#x} phdr={:#x} phnum={}\n", entry, elf_info.phdr_vaddr, elf_info.phnum));
+    unsafe {
+        let task_id = crate::task::create_task(crate::syscall::user_task_entry, 1);
+        if task_id < crate::task::MAX_TASKS {
+            crate::syscall::register_user_task(task_id, entry, stack_top);
+            crate::syscall::USER_TASK_ID = task_id;
+        }
+    }
+    unsafe { entry_ring3(entry, stack_top) };
 }
 
 fn run_initrd_elf(name: &str, user_stack_top: u64) -> ! {
+    run_initrd_elf_with_args(name, &[name], user_stack_top)
+}
+
+fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> ! {
     let name_bytes = name.as_bytes();
     let elf_data = match crate::initrd::find(name_bytes) {
         Some((data, size)) => unsafe { core::slice::from_raw_parts(data, size) },
@@ -515,10 +733,10 @@ fn run_initrd_elf(name: &str, user_stack_top: u64) -> ! {
             }
         };
         let interp_base = interp_info.load_base;
-        let sp = unsafe { elf::build_stack(user_stack_top, 4, name, &elf_info, interp_base) };
+        let sp = unsafe { elf::build_stack_with_args(user_stack_top, 4, argv, &elf_info, interp_base) };
         (interp_info.entry, sp)
     } else {
-        let sp = unsafe { elf::build_stack(user_stack_top, 4, name, &elf_info, 0) };
+        let sp = unsafe { elf::build_stack_with_args(user_stack_top, 4, argv, &elf_info, 0) };
         (elf_info.entry, sp)
     };
 

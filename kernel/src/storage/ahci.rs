@@ -2,8 +2,6 @@
 //!
 //! J6.1 : détection, ABAR, init port 0, lecture d'un secteur.
 
-use crate::io::{inl, outl};
-
 const AHCI_CAP: usize = 0x00;
 const AHCI_GHC: usize = 0x04;
 const AHCI_PI: usize = 0x0C;

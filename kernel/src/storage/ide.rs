@@ -5,7 +5,6 @@
 use crate::io::{inb, inw, outb, outw};
 
 const IDE_DATA: u16 = 0x1F0;
-const IDE_ERROR: u16 = 0x1F1;
 const IDE_SECCOUNT: u16 = 0x1F2;
 const IDE_LBA_LO: u16 = 0x1F3;
 const IDE_LBA_MID: u16 = 0x1F4;
@@ -13,10 +12,8 @@ const IDE_LBA_HI: u16 = 0x1F5;
 const IDE_DEVICE: u16 = 0x1F6;
 const IDE_STATUS: u16 = 0x1F7;
 const IDE_COMMAND: u16 = 0x1F7;
-const IDE_ALTSTATUS: u16 = 0x3F6;
 
 const STATUS_BSY: u8 = 0x80;
-const STATUS_DRDY: u8 = 0x40;
 const STATUS_DRQ: u8 = 0x08;
 const STATUS_ERR: u8 = 0x01;
 

@@ -6,7 +6,6 @@
 //!
 //! Conçu pour être testé par `tcp_self_test()` au boot (marker J5.4).
 
-use crate::io::{inb, inl, inw, outb, outl, outw};
 use crate::net::virtio_net;
 
 const SRC_IP: [u8; 4] = [10, 0, 2, 15];
@@ -50,7 +49,7 @@ static mut TCB: Tcb = Tcb {
 static mut TICKS_BASE: u64 = 0;
 
 fn now_ticks() -> u64 {
-    unsafe { crate::irq::ticks() }
+    crate::irq::ticks()
 }
 
 pub fn mac_for(ip: [u8; 4]) -> Option<[u8; 6]> {
@@ -276,7 +275,7 @@ unsafe fn poll_incoming() {
                 // données ?
                 if payload_len > 0 {
                     // copier dans rx_buf
-                    let space = TCB.rx_buf.len() - TCB.rx_len;
+                    let space = 4096 - TCB.rx_len;
                     let to_copy = core::cmp::min(payload_len, space);
                     if to_copy > 0 {
                         TCB.rx_buf[TCB.rx_len..TCB.rx_len + to_copy]
@@ -443,7 +442,8 @@ pub unsafe fn tcp_recv(buf: &mut [u8]) -> usize {
         buf[..n].copy_from_slice(&TCB.rx_buf[..n]);
         // décaler
         if n < TCB.rx_len {
-            TCB.rx_buf.copy_within(n..TCB.rx_len, 0);
+            let rx_buf = &mut *core::ptr::addr_of_mut!(TCB.rx_buf);
+            rx_buf.copy_within(n..TCB.rx_len, 0);
         }
         TCB.rx_len -= n;
     }

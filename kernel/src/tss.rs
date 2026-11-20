@@ -13,8 +13,6 @@
  *                débordement : repartir sur la pile courante la
  *                ferait planter à nouveau. IST1 évite le triple fault.
  *
- *   - IOMAP    : absente (I/O map base = 0xFFFF, au-delà de la TSS).
- *
  * Layout 64 bits (Intel SDM vol. 3, tableau 7-13) — ATTENTION, les
  * champs ne sont PAS alignés sur 8 octets : RSP0 commence à l'offset 4
  * (u32 reserved suivi directement de RSP0), IST1 à l'offset 36. C'est
@@ -122,6 +120,10 @@ static mut TSS: Tss = Tss {
 #[link_section = ".data"]
 static mut IST1_STACK: IstStack = IstStack { bytes: [0; 8192] };
 
+extern "C" {
+    static syscall_stack_top: u8;
+}
+
 /// --- Sélecteurs de segment (GDT) ---
 ///
 ///   [0] null      0x00
@@ -131,6 +133,7 @@ static mut IST1_STACK: IstStack = IstStack { bytes: [0; 8192] };
 ///   [4] TSS high  0x20  (mis à jour par init)
 ///   [5] données R3 0x28  0x00AF_F200_0000_FFFF (DPL=3)
 ///   [6] code R3   0x30  0x00BF_FA00_0000_FFFF (DPL=3, L=1, G=1)
+///   [7] code R0 64 0x38  0x00BF_9A00_0000_FFFF (DPL=0, L=1, G=1)
 ///
 /// J7-B2 : les rôles de [5] et [6] sont INVERSÉS par rapport à l'ancienne
 /// GDT (code en 0x28 / données en 0x30). `sysret` (QEMU helper_sysret,
@@ -141,8 +144,6 @@ static mut IST1_STACK: IstStack = IstStack { bytes: [0; 8192] };
 /// `sysret` ne lit pas la GDT, mais la première `iretq` depuis une IRQ en
 /// anneau 3 rechargeait CS=0x23 → #GP. Nouveaux sélecteurs : CS=0x33,
 /// SS=0x2b (comme Linux : __USER_CS=0x33, __USER_DS=0x2b).
-///   [7] code R0 64 0x38  0x00BF_9A00_0000_FFFF (DPL=0, L=1, G=1)
-pub const KERNEL_DS: u16 = 0x10;
 /// Code segment 64-bit (L=1) pour syscall/iretq — sélecteur 0x38.
 /// Distinct de KERNEL_CS (0x08, L=0) : le noyau ne peut pas faire de
 /// far-jump pour recharger CS (higher-half), donc CS reste celui du
@@ -215,10 +216,13 @@ fn tss_descriptor(base: u64, limit: u64) -> (u64, u64) {
 ///
 /// Appelée une seule fois, en mode long, avant `idt::init`.
 /// `stack_top` est le sommet de la pile du noyau (celui de boot.s).
-pub unsafe fn init(stack_top: u64) {
+pub unsafe fn init(_stack_top: u64) {
     // --- TSS ---
     let tss = &mut *core::ptr::addr_of_mut!(TSS);
-    tss.rsp0 = stack_top;
+    // Les interruptions depuis R3 doivent utiliser une pile noyau dédiée.
+    // Le RSP capturé dans main() est une adresse temporaire au milieu de la
+    // pile de boot et peut écraser les frames de kernel_main pendant l'IRQ.
+    tss.rsp0 = core::ptr::addr_of!(syscall_stack_top) as u64;
     let ist_top = (core::ptr::addr_of!(IST1_STACK) as usize + 8192) as u64;
     tss.ist1 = ist_top;
 

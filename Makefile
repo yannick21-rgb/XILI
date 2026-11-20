@@ -32,7 +32,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-net clean
+.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-net test-busybox clean
 
 all: iso
 
@@ -105,7 +105,7 @@ run-esp: esp
 # du BSS sur la table de pages), pas un problème PS/2. Ces marqueurs sont
 # imprimés IRQ masquées (ps2::marker) pour ne pas être découpés par un tick.
 test: iso
-	@(sleep 20; printf 'hello.elf\n'; sleep 2) | timeout 120 qemu-system-x86_64 -cdrom $(ISO) -m 512M -serial stdio -monitor none -no-reboot > $(LOG) 2>&1 || true
+	@(sleep 20; printf 'hello.elf\n'; sleep 2) | timeout 45 qemu-system-x86_64 -cdrom $(ISO) -m 512M -display none -serial stdio -monitor none -no-reboot > $(LOG) 2>&1 || true
 	@# GRUB/QEMU avale les 2 premiers octets du flux serie au demarrage :
 	# les marqueurs du debut du boot perdent leurs 2 premiers caracteres
 	# (« J2.3: » arrive « 2.3: »). On normalise le log avant de tester.
@@ -130,7 +130,7 @@ test: iso
 	  && grep -q "J7.2: PS/2 init end" $(LOG) \
 	  && grep "TH" $(LOG) >/dev/null \
 	  && ! grep -qi "panic" $(LOG) \
-	  && echo "TEST OK — BIOS (J1 + J2.3 + J2.3b + J2.4 + J2.5 + J2.5c + J2.6 + J2.6b + J2.7 + J2.7b + J2.8 + J3.4 + shell/J4.1 + PS/2 J7.2/J7.3)" \
+	  && echo "TEST OK — BIOS (J1 + J2.3 + J2.3b + J2.4 + J2.5 + J2.5c + J2.6 + J2.6b + J2.7 + J2.7b + J2.8 + J3.4 + shell ELF minimal + PS/2 J7.2/J7.3)" \
 	  || (echo "TEST ECHEC"; tail -40 $(LOG); exit 1)
 
 # J6 : stockage IDE + ext2 — le disque ext2 de test doit contenir
@@ -140,8 +140,11 @@ test-storage: iso
 	@timeout 70 qemu-system-x86_64 -cdrom $(ISO) -m 512M -nographic -no-reboot -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > $(LOG) 2>&1 || true
 	@grep -q "J6.1: IDE OK" $(LOG) \
 	  && grep -q "J6.2: ext2 OK" $(LOG) \
+	  && grep -q "J6.2b: ext2 montee comme racine VFS" $(LOG) \
 	  && grep -q "hello from ext2 disk" $(LOG) \
-	  && echo "TEST OK — J6 stockage IDE + ext2" \
+	  && grep -q "J6.3: ext2 VFS lookup/read OK" $(LOG) \
+	  && grep -q "J6.4: ext2 getdents64 OK" $(LOG) \
+	  && echo "TEST OK — J6 IDE + ext2 root mount + VFS lookup/read/getdents64" \
 	  || (echo "TEST ECHEC (J6)"; grep -a "J6\|ext2:" $(LOG) | head -20; exit 1)
 
 test-net: iso
@@ -201,6 +204,33 @@ test-uefi: iso-uefi esp
 	  && ! grep -q "!" $(UEFI_LOG) \
 	  && echo "TEST OK — UEFI ESP (J1 + J2.3 + J2.3b + J2.4 + J2.5c + J2.7 + J2.7b + J2.8 + J7.2/J7.3 PS/2)" \
 	  || (echo "TEST UEFI ECHEC (ESP)"; tail -40 $(UEFI_LOG); exit 1)
+
+# Preuve J7-B2 : le curseur logiciel suit bien la souris.
+#
+# Boot QEMU sous OVMF, screendump, injection de mouvements souris via QMP,
+# screendump, comparaison pixel a pixel. Le test est auto-verifiant : il
+# exige que la bbox corresponde exactement a l'amplitude injectee
+# (4 x +20 en x, 4 x +10 en y depuis le centre de l'ecran). Un
+# regroupement decale des paquets PS/2 (octet parasite) fausse l'amplitude
+# et fait echouer le test.
+test-j7-cursor: iso-uefi
+	@python3 tools/test-j7-cursor.py $(CURDIR)
+
+# J7-B4 : BusyBox statique. La branche smoke est compilée par feature dans
+# main.rs, sans remplacer le fichier source du noyau.
+test-busybox:
+	@python3 tools/mk-initrd.py /tmp/xili-busybox-initrd.cpio assets/busybox
+	@XILI_INITRD=/tmp/xili-busybox-initrd.cpio RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke
+	@rm -f /tmp/xili-busybox.log
+	@rm -rf /tmp/xili-busybox-iso
+	@mkdir -p /tmp/xili-busybox-iso/boot/grub
+	@cp $(KERNEL) /tmp/xili-busybox-iso/boot/kernel
+	@cp boot/grub.cfg /tmp/xili-busybox-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o /tmp/xili-busybox.iso /tmp/xili-busybox-iso >/dev/null
+	@timeout 15 qemu-system-x86_64 -cdrom /tmp/xili-busybox.iso -m 512M -display none -serial file:/tmp/xili-busybox.log -monitor none -no-reboot >/dev/null 2>&1 || true
+	@grep -q "XILI_BUSYBOX_SH_OK" /tmp/xili-busybox.log \
+	  && echo "TEST OK — BusyBox statique (sh -c + builtin echo)" \
+	  || (echo "TEST ECHEC — BusyBox sh"; tail -40 /tmp/xili-busybox.log; exit 1)
 
 clean:
 	cargo clean

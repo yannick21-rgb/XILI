@@ -9,13 +9,14 @@ l'écosystème existant (musl, Alpine, Wayland, Mesa, Wine).
 
 ## État actuel
 
-**Jalon J1 atteint** : le noyau boote, passe en mode long 64 bits,
-initialise une console (série + VGA texte) et affiche les informations
-multiboot2.
-
-**J2.1 atteint** : le noyau boote aussi en **UEFI**, sous le firmware
-OVMF, sans BIOS — par ISO hybride et par ESP disque. C'est le critère
-d'acceptation UEFI du jalon J2 ; le chargeur reste GRUB.
+Le noyau démarre en BIOS et UEFI sous QEMU. Les tests disponibles couvrent
+la mémoire, les interruptions, l'ordonnanceur, un shell ELF minimal, le
+stockage IDE/ext2 de démonstration, la détection virtio-net et le curseur
+graphique sous OVMF. Le projet n'est pas encore un système de bureau :
+l'initrd ne contient pas Alpine/BusyBox, le réseau utilisateur et le
+stockage racine restent incomplets, et il n'y a pas de compositeur graphique.
+Voir [project_state.md](project_state.md) et [docs/ROADMAP.md](docs/ROADMAP.md)
+pour les limites et travaux restants.
 
 ```
 XILI - noyau x86-64 (Rust)
@@ -54,8 +55,11 @@ make run          # boote dans QEMU avec affichage + série
 make run-headless # boote sans affichage (série dans le terminal)
 make run-uefi     # boote l'ISO UEFI sous OVMF
 make run-esp      # boote l'ESP sous OVMF
-make test         # BIOS : vérifie que le noyau atteint J1
-make test-uefi     # UEFI : les deux chemins sous OVMF
+make test         # BIOS : mémoire, tâches, shell et PS/2
+make test-uefi    # UEFI : les deux chemins sous OVMF (ISO + ESP)
+make test-storage # IDE/ext2 de démonstration
+make test-net     # détection de virtio-net seulement
+make test-j7-cursor # déplacement du curseur sous QEMU/OVMF
 make clean
 ```
 

@@ -749,12 +749,19 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
     // J4-C : enregistrer le processus comme tâche du scheduler, puis
     // passer en ring 3 via entry_ring3. Le contexte du processus est
     // sauvegardé dans sa tâche à chaque syscall (handle_syscall).
+    //
+    // Section critique : create_task pose un frame de bloc GPR (CS noyau)
+    // et is_user=false ; register_user_task le remplace par un frame iretq
+    // utilisateur (CS=0x33). Un tick timer entre les deux pourrait élire
+    // la tâche à moitié initialisée et iretq avec CS=0 (#GP index 0).
     unsafe {
+        asm!("cli");
         let task_id = crate::task::create_task(crate::syscall::user_task_entry, 1);
         if task_id < crate::task::MAX_TASKS {
             crate::syscall::register_user_task(task_id, entry, stack_top);
             crate::syscall::USER_TASK_ID = task_id;
         }
+        asm!("sti");
     }
 
     unsafe { entry_ring3(entry, stack_top) };

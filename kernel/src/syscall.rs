@@ -291,15 +291,23 @@ pub static mut USER_TASK_ID: usize = 0;
 /// PID chez le parent). L'enfant est inséré dans le scheduler et
 /// reprendra sur sa propre pile lors du prochain tick.
 fn sys_fork(gpr_ptr: u64) -> i64 {
+    // Section critique (même race que run_initrd_elf) : create_task pose
+    // un frame GPR noyau et is_user=false ; un tick entre create_task et
+    // le marquage is_user=true pourrait élire une tâche à moitié
+    // initialisée -> iretq avec CS=0 (#GP index 0).
+    unsafe { core::arch::asm!("cli") };
+
     // 1. Créer une nouvelle tâche dans le scheduler.
     let child_task_id = unsafe { task::create_task(fork_child_entry, 2) };
     if child_task_id >= task::MAX_TASKS {
+        unsafe { core::arch::asm!("sti") };
         return -12; // -ENOMEM
     }
 
     // 2. Allouer un PID.
     let pid = unsafe { alloc_pid() };
     if pid == 0 {
+        unsafe { core::arch::asm!("sti") };
         return -12;
     }
 
@@ -356,6 +364,8 @@ fn sys_fork(gpr_ptr: u64) -> i64 {
         // Dans le parent, RAX = pid de l'enfant.
         set_gpr(gpr_ptr, SYS_RAX, pid as u64);
     }
+
+    unsafe { core::arch::asm!("sti") };
 
     // 5. Retourner le PID enfant au parent.
     pid as i64

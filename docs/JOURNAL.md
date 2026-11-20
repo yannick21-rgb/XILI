@@ -1,3 +1,24 @@
+## 2026-11-20 — J7-D : evdev en anneau 3 + correction d'une race #GP
+
+- **J7-D validé** : `python3 tools/test-j7d.py` -> `TEST J7.3 OK`. Le probe
+  `probe_j7d` ouvre `/dev/input/event11` (clavier) et `event12` (souris),
+  lit en boucle bornée, imprime les comptages et se termine proprement
+  (`J3.3: processus ELF termine (exit code 0)`).
+- Correctifs du probe : `syscall` écrase `%rcx` (print_uint utilisait ce
+  registre comme compteur de chiffres à travers un write -> pile épuisée,
+  #PF utilisateur) ; `syscall_entry` du noyau écrase `%r15` (user RSP) ->
+  comptage déplacé en `%r14`/`%rbp` ; harnais `time.time() < 45` comparait
+  l'epoch absolue -> `time.time() + 45`.
+- **Race #GP corrigée** (flaky `make test`, 1 échec sur 4) : un tick timer
+  entre `create_task` (frame bloc GPR, CS noyau, `is_user=false`) et
+  `register_user_task` (frame iretq, CS=0x33) pouvait élire une tâche à
+  moitié initialisée ; `resume_ring3` faisait alors `iretq` avec CS=0
+  (#GP « interne [GDT/LDT], index 0 »). Section critique `cli`/`sti`
+  ajoutée dans `run_initrd_elf_with_args` et `sys_fork`.
+- Validation : `make test` 6/6 puis 3/3, `test-net`, `test-storage`,
+  `test-uefi`, `test-j7-cursor`, `test-busybox`, `test-j7d.py` — tous OK.
+
+---
 ## 2026-11-14 — J7-B2 : curseur logiciel — cause racine de l'octet parasite
 
 - **Preuve J7-B2 obtenue** : 156 pixels différents entre deux `screendump`

@@ -361,7 +361,12 @@ J1: noyau charge, mode long actif, console OK.
    sortie est vide → lecture de la valeur périmée `0xFA`, qui décalait le
    regroupement des paquets en 3). Corrigé par une garde OBF/AUX sur le
    statut `0x64` avant toute lecture de `0x60` (+ drain dans `ps2::init`).
-   Reste : evdev complet (en cours), compositeur, Wayland, Mesa.
+   **Lecture evdev en anneau 3 — faite** (J7-D, 2026-11-20) :
+   `/dev/input/event11` (clavier) et `event12` (souris) lisibles depuis
+   un programme utilisateur (openat/read/close), prouvé par
+   `python3 tools/test-j7d.py` -> `TEST J7.3 OK`. Race timer #GP corrigée
+   (cli/sti autour de create_task + register_user_task / sys_fork).
+   Reste : filtrage/touchpad, compositeur, Wayland, Mesa.
 3. Compositeur maison (animations côté serveur, vsync, triple buffering).
 4. Wayland (protocole) + toolkit (GTK/Qt ou maison).
 5. Mesa : `llvmpipe` d'abord, puis pilote GPU Intel/AMD.

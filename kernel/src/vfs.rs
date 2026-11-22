@@ -206,6 +206,9 @@ pub unsafe fn lookup(name: &[u8]) -> Option<Inode> {
         b"input/event12" => {
             return Some(Inode { file_type: FileType::CharDev, minor: 12, data: core::ptr::null(), size: 0 });
         }
+        b"wm" => {
+            return Some(Inode { file_type: FileType::CharDev, minor: 100, data: core::ptr::null(), size: 0 });
+        }
         _ => {}
     }
 
@@ -993,6 +996,7 @@ fn char_dev_read(
         9 => dev_random_read(buf, count, pos, _fd),
         10 => dev_pty_read(buf, count, pos, _fd),
         11 => char_dev_input_read(inode, buf as *mut crate::input::EvdevEvent, count, pos, _fd),
+        100 => 0, // /dev/wm : write-only (commandes fenêtre)
         _ => 0,
     }
 }
@@ -1010,6 +1014,7 @@ fn char_dev_write(
         5 => dev_zero_write(buf, count, pos, _fd),
         8 => dev_random_write(buf, count, pos, _fd),
         10 => dev_pty_write(buf, count, pos, _fd),
+        100 => char_wm_write(inode, buf, count, pos, _fd),
         _ => 0,
     }
 }
@@ -1518,4 +1523,33 @@ pub unsafe fn getdents64(fd: usize, buf: *mut u8, count: usize) -> Result<usize,
     }
     if let Some(ref mut open_file) = OPEN_FILES[fd] { open_file.pos = index; }
     Ok(written)
+}
+
+/// Lecture du périphérique window manager (/dev/wm) — write-only.
+fn char_wm_read(
+    _inode: &Inode,
+    _buf: *mut u8,
+    _count: usize,
+    _pos: usize,
+    _fd: *const FileDesc,
+) -> usize {
+    0
+}
+
+/// Écriture de commande sur le périphérique window manager (/dev/wm).
+fn char_wm_write(
+    _inode: &Inode,
+    buf: *const u8,
+    count: usize,
+    _pos: usize,
+    _fd: *const FileDesc,
+) -> usize {
+    // /dev/wm est write-only. Le protocole est défini par tools/wm_demo.s :
+    //   0x01: CREATE_WINDOW title(32) x y w h color -> id
+    //   0x02: DRAW_FILL id x y w h color
+    //   0x03: FOCUS id
+    //   0x04: POLL
+    //   0x05: QUIT
+    crate::console::print(format_args!("wm: /dev/wm write op=0x{:02x} (pas encore impl)\n", unsafe { *buf }));
+    count
 }

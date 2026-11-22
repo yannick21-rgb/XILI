@@ -568,10 +568,25 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             }
         }
 
-        // Premier lanceur : le shell d'initialisation (J3/J4). Il lit une
-        // ligne sur /dev/tty, execve le programme du initrd, puis recommence.
-        #[cfg(not(feature = "busybox-smoke"))]
-        run_initrd_elf("shell.elf", user_stack_top);
+        // Si XILI_USERLAND est défini (ex: XILI_USERLAND=probe_j7d), on
+        // lance ce programme à la place du shell — utilisé par les portes
+        // d'acceptation. Sinon : BusyBox en mode smoke, ou shell interactif.
+        let userland = match option_env!("XILI_USERLAND") {
+            Some(s) if !s.is_empty() => Some(s),
+            _ => None,
+        };
+        if let Some(userland) = userland {
+            run_initrd_elf(userland, user_stack_top);
+        } else {
+            #[cfg(feature = "busybox-smoke")]
+            run_initrd_elf_with_args(
+                "busybox",
+                &["busybox", "sh", "-c", "echo XILI_BUSYBOX_SH_OK"],
+                user_stack_top,
+            );
+            #[cfg(not(feature = "busybox-smoke"))]
+            run_initrd_elf("shell.elf", user_stack_top);
+        }
     }
 
 #[cfg(feature = "ext2-exec")]

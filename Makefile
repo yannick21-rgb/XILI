@@ -15,7 +15,7 @@ OVMF_VARS := /usr/share/OVMF/OVMF_VARS_4M.fd
 # `static` n'émet que des R_X86_64_32 qui débordent au-dessus de 4 GiB (pour
 # les casts `as u64` et les références format_args! → #PF). Le code-model
 # `kernel` émet des R_X86_64_64 / RIP-relatifs qui tiennent sur 64 bits.
-RUSTFLAGS := -C no-redzone=yes \
+RUSTFLAGS := -C no-redzone=yes -C panic=abort \
              -C relocation-model=static \
              -C code-model=kernel \
              -C link-arg=-nostdlib \

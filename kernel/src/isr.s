@@ -336,10 +336,19 @@ entry_ring3:
     movq %rax, %gs
 
     pushq $0x2b                      # User SS (0x28 | RPL=3)
-    pushq %rsi                        # User RSP (stack top)
+    pushq %rsi                        # User RSP (stack top of the userland stack)
     pushq $0x202                      # User RFLAGS (IF=1 — voir note J7-B2)
     pushq $0x33                       # User CS (0x30 | RPL=3)
     pushq %rdi                        # User RIP (entry point)
+    # Au retour en anneau 3, on fournit les registres de l'entry point
+    # de l'espace utilisateur au format C numérique (Linux ABI) : celui
+    # que glibc/les binaires statiques attendent pour leur _start —
+    # rdi=argc, rsi=argv, rdx=envp, rcx=auxv. La pile est déjà alimentée
+    # par build_stack (argc, argv[0..], envp[0..], auxv[0..]).
+    movq (%rsi), %rdi                 # rdi = argc
+    leaq 8(%rsi), %rsi                # rsi = argv[0]
+    movq 16(%rsi), %rdx               # rdx = envp[0] (NULL)
+    leaq 24(%rsi), %rcx               # rcx = &auxv[0]
     iretq
 
 

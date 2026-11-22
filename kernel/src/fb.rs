@@ -7,10 +7,10 @@ use crate::mm::paging;
 const FB_VIRT_BASE: u64 = paging::HIGHER_HALF + 0x2000_0000;
 
 static mut FB_READY: bool = false;
-static mut FB_VIRT: u64 = 0;
+pub static mut FB_VIRT: u64 = 0;
 static mut FB_WIDTH: u32 = 0;
 static mut FB_HEIGHT: u32 = 0;
-static mut FB_PITCH: u32 = 0;
+pub static mut FB_PITCH: u32 = 0;
 static mut FB_BPP: u8 = 0;
 
 // Curseur logiciel (J7-B2). Chaîne câblée : IRQ12 → irq::handle_mouse →
@@ -87,6 +87,16 @@ pub unsafe fn width() -> u32 {
 }
 pub unsafe fn height() -> u32 {
     FB_HEIGHT
+}
+
+/// Adresse virtuelle du framebuffer (plus haut de la mémoire, higher-half).
+pub unsafe fn base_virt() -> u64 {
+    FB_VIRT
+}
+
+/// Ligne de pixels dans le framebuffer (contenu par ligne, en octets).
+pub unsafe fn pitch() -> u32 {
+    FB_PITCH
 }
 
 // read_pixel removed (unused)

@@ -197,7 +197,6 @@ pub unsafe fn init() -> (bool, bool) {
         outb(0x64, 0xA8);
         wait_input_empty();
     }
-
     // Configurer les IRQ (lire config, set bits 0 et 1).
     outb(0x64, 0x20);
     wait_output_full();
@@ -219,5 +218,16 @@ pub unsafe fn init() -> (bool, bool) {
     flush_output();
 
     marker(format_args!("J7.2: PS/2 init end\n"));
-    (kb_ok, mouse_ok)
+    marker(format_args!("J7.4: PS/2 init done (kb={}, mouse={})\n", kb_ok, mouse_ok));
+    return (kb_ok, mouse_ok);
+}
+/// Position courante de la souris (pixels, coordonnées du framebuffer).
+/// Retourne le couple (x, y). Appeler en `unsafe`.
+pub unsafe fn mouse_x() -> i32 {
+    MOUSE_X
+}
+
+/// Position courante de la souris (pixels). Retourne le y.
+pub unsafe fn mouse_y() -> i32 {
+    MOUSE_Y
 }

@@ -44,6 +44,7 @@ mod tss;
 mod vga;
 mod vfs;
 mod input;
+mod wm;
 
 global_asm!(include_str!("boot.s"), options(att_syntax));
 global_asm!(include_str!("isr.s"), options(att_syntax));
@@ -380,6 +381,9 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     static mut RING3_STACK: AlignedStack = AlignedStack([0; 8192]);
     let stack_backing = core::ptr::addr_of!(RING3_STACK) as u64;
     let stack_phys = stack_backing - mm::paging::HIGHER_HALF;
+    // L'espace pile utilisateur : 2 pages (8 Kio), suffisant pour le
+    // shell d'initialisation (J3/J4). Ne pas agrandir : une pile trop
+    // grande collisionne avec le TSS/GDT (voir #GP J3.5 bustab).
     const USER_STACK_BASE: u64 = 0x0000_7fff_ffff_d000;
     let user_stack_top = USER_STACK_BASE + 8192;
     for page in 0..2u64 {
@@ -523,6 +527,8 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         console::print(format_args!("J7.1: framebuffer OK\n"));
         unsafe { crate::fb::cursor_init() };
         console::print(format_args!("J7.6: curseur OK\n"));
+        // Initialiser le mini-compositor (J7.4+)
+        unsafe { crate::wm::init(crate::fb::width(), crate::fb::height()) };
     } else {
         console::print(format_args!("J7.1: framebuffer absent ou echec\n"));
     }
@@ -562,25 +568,10 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             }
         }
 
-        // Si XILI_USERLAND est défini (ex: XILI_USERLAND=ls), on lance ce
-        // programme à la place de shell.elf — utilisé par la porte d'acceptation
-        // du même nom. Sinon on lance le shell interactif.
-        let userland = match option_env!("XILI_USERLAND") {
-            Some(s) if !s.is_empty() => Some(s),
-            _ => None,
-        };
-        if let Some(userland) = userland {
-            run_initrd_elf(userland, user_stack_top);
-        } else {
-            #[cfg(feature = "busybox-smoke")]
-            run_initrd_elf_with_args(
-                "busybox",
-                &["busybox", "sh", "-c", "echo XILI_BUSYBOX_SH_OK"],
-                user_stack_top,
-            );
-            #[cfg(not(feature = "busybox-smoke"))]
-            run_initrd_elf("shell.elf", user_stack_top);
-        }
+        // Premier lanceur : le shell d'initialisation (J3/J4). Il lit une
+        // ligne sur /dev/tty, execve le programme du initrd, puis recommence.
+        #[cfg(not(feature = "busybox-smoke"))]
+        run_initrd_elf("shell.elf", user_stack_top);
     }
 
 #[cfg(feature = "ext2-exec")]

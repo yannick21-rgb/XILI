@@ -451,22 +451,24 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
     task.is_user = true;
 }
 ///
-/// Construit un frame d'interruption factice (rip = adresse de reprise,
-/// cs = USER_CS, rflags = IF) sur la pile de la tâche, puis la rend
-/// courante. Le `syscall` qui a déclenché l'enregistrement reprendra
-/// sur ce frame.
+// Construit un frame d'interruption factice (rip = adresse de reprise,
+// cs = USER_CS, rflags = IF) sur la pile de la tâche, puis la rend
+// courante. Le `syscall` qui a déclenché l'enregistrement reprendra
+// sur ce frame.
 pub unsafe fn register_user_task(task_id: usize, user_rip: u64, user_rsp: u64) {
     let task = &mut task::TASKS[task_id];
     let stack_top = task.stack.as_ptr() as u64 + task::TASK_STACK_SIZE as u64;
 
-    // Frame iretq en haut de pile : [rip][cs][rflags][rsp][ss].
+    // Frame iretq en haut de pile : [rip][cs][rflags][ss][rsp].
+    // iretq pop order (RIP, CS, RFLAGS, SS, RSP) :
+    // offset 0 = rip, 8 = cs, 16 = rflags, 24 = ss, 32 = rsp.
     let rsp = stack_top - 40;
     let frame = rsp as *mut u64;
     core::ptr::write_volatile(frame.add(0), user_rip);   // rip
     core::ptr::write_volatile(frame.add(1), 0x33);       // cs = USER_CS|RPL3
     core::ptr::write_volatile(frame.add(2), 0x202);      // rflags = IF
-    core::ptr::write_volatile(frame.add(3), user_rsp);   // rsp
-    core::ptr::write_volatile(frame.add(4), 0x2b);       // ss = USER_DS|RPL3
+    core::ptr::write_volatile(frame.add(3), 0x2b);       // ss = USER_DS|RPL3
+    core::ptr::write_volatile(frame.add(4), user_rsp);   // rsp = ring-3 stack top
 
     task.saved_rsp = rsp;
     task.priority = 1;
@@ -542,8 +544,17 @@ fn sys_execve(filename: u64, _argv: u64, _envp: u64) -> i64 {
         }
     }
 
-    // 3. Sauter vers le point d'entrée (ne retourne pas).
-    unsafe { crate::entry_ring3(entry, stack_top) };
+    // Reprise en anneau 3 : le frame iretq a été préparé par
+    // `register_user_task` (appelée avant), `saved_rsp` pointe dessus.
+    // On se branche directement sur `resume_ring3` qui fait l'iretq.
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, rsp",
+            "jmp resume_ring3",
+            in(reg) crate::task::TASKS[USER_TASK_ID].saved_rsp,
+            options(noreturn)
+        );
+    }
 }
 
 /// sys_wait4(pid, wstatus, options) — attend la fin d'un enfant.

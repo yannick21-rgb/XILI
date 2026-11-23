@@ -753,13 +753,11 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
     console::print(format_args!("  execution en R3 via iretq...\n"));
 
     // J4-C : enregistrer le processus comme tâche du scheduler, puis
-    // passer en ring 3 via entry_ring3. Le contexte du processus est
-    // sauvegardé dans sa tâche à chaque syscall (handle_syscall).
-    //
-    // Section critique : create_task pose un frame de bloc GPR (CS noyau)
-    // et is_user=false ; register_user_task le remplace par un frame iretq
-    // utilisateur (CS=0x33). Un tick timer entre les deux pourrait élire
-    // la tâche à moitié initialisée et iretq avec CS=0 (#GP index 0).
+    // reprendre la tâche userland. Le frame iretq est préparé par
+    // `register_user_task` au sommet de la pile utilisateur ; on ne
+    // construit rien ici — on se branche directement sur `resume_ring3`,
+    // qui fait l'iretq avec le frame prêt (CS=0x33, SS=0x2b, RFLAGS=0x202,
+    // RSP=pile utilisateur top). `entry_ring3` n'est plus utilisée ici.
     unsafe {
         asm!("cli");
         let task_id = crate::task::create_task(crate::syscall::user_task_entry, 1);
@@ -768,9 +766,28 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
             crate::syscall::USER_TASK_ID = task_id;
         }
         asm!("sti");
-    }
 
-    unsafe { entry_ring3(entry, stack_top) };
+        // Reprise en anneneau 3 : RSP = saved_rsp (frame iretq sur la pile
+        // utilisateur). `resume_ring3` lit le frame et fait l'iretq direct.
+        unsafe {
+            // Debug dump du frame iretq (les 5 mots de 8 octets) pour
+            // vérifier que CS=0x33, SS=0x2b, RSP=user_rsp avant l'iretq.
+            let saved_rsp = crate::task::TASKS[task_id].saved_rsp;
+            let frame = saved_rsp as *const u64;
+            let rip = unsafe { *frame.add(0) };
+            let cs  = unsafe { *frame.add(1) };
+            let rflags = unsafe { *frame.add(2) };
+            let ss  = unsafe { *frame.add(3) };
+            let user_rsp = unsafe { *frame.add(4) };
+            console::print(format_args!("DEBUG frame iretq: rip=0x{rip:016x} cs=0x{cs:016x} rflags=0x{rflags:016x} ss=0x{ss:016x} user_rsp=0x{user_rsp:016x}\n"));
+            core::arch::asm!(
+                "mov {0}, rsp",
+                "jmp resume_ring3",
+                in(reg) saved_rsp,
+                options(noreturn)
+            );
+        }
+    }
 }
 
 #[panic_handler]

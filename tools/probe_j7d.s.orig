@@ -1,0 +1,176 @@
+.global _start
+
+.equ SYS_OPENAT, 56
+.equ SYS_READ, 0
+.equ SYS_CLOSE, 3
+.equ SYS_EXIT, 60
+.equ SYS_WRITE, 1
+.equ AT_FDCWD, -100
+
+.section .data
+evdev_event11:
+    .asciz "/dev/input/event11"
+evdev_event12:
+    .asciz "/dev/input/event12"
+
+.section .bss
+    .balign 16
+buf:
+    .space 64
+
+.section .text
+_start:
+    /* Open /dev/input/event11 (keyboard) */
+    movq $SYS_OPENAT, %rax
+    movq $AT_FDCWD, %rdi
+    leaq     evdev_event11(%rip), %rsi
+    xorq     %rdx, %rdx           /* O_RDONLY */
+    syscall
+    testq    %rax, %rax
+    js       fail
+    movq     %rax, %r12            /* fd keyboard */
+
+    /* Open /dev/input/event12 (mouse) */
+    movq     $SYS_OPENAT, %rax
+    movq     $AT_FDCWD, %rdi
+    leaq     evdev_event12(%rip), %rsi
+    xorq     %rdx, %rdx
+    syscall
+    testq    %rax, %rax
+    js       fail
+    movq     %rax, %r13            /* fd mouse */
+
+.read_loop:
+    /* Read from keyboard */
+    movq     $SYS_READ, %rax
+    movq     %r12, %rdi
+    leaq     buf(%rip), %rsi
+    movq     $64, %rdx
+    syscall
+    testq    %rax, %rax
+    js       fail
+    incq     %rbx
+
+    /* Read from mouse */
+    movq     $SYS_READ, %rax
+    movq     %r13, %rdi
+    leaq     buf(%rip), %rsi
+    movq     $64, %rdx
+    syscall
+    testq    %rax, %rax
+    js       fail
+    incq     %rcx
+
+    cmpq     $50, %rbx
+    jae      .done
+
+    jmp      .read_loop
+
+.done:
+    /* Print results */
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    leaq     done_msg(%rip), %rsi
+    movq     $done_msg_len, %rdx
+    syscall
+
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    leaq     kb_count(%rip), %rsi
+    movq     $kb_count_len, %rdx
+    syscall
+
+    movq     %rbx, %rdx
+    movq     $10, %rsi
+    call     print_uint
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    leaq     newline(%rip), %rsi
+    movq     $1, %rdx
+    syscall
+
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    leaq     mouse_count(%rip), %rsi
+    movq     $mouse_count_len, %rdx
+    syscall
+
+    movq     %rcx, %rdx
+    movq     $10, %rsi
+    call     print_uint
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    leaq     newline(%rip), %rsi
+    movq     $1, %rdx
+    syscall
+
+    movq     $SYS_CLOSE, %rax
+    movq     %r12, %rdi
+    syscall
+    movq     $SYS_CLOSE, %rax
+    movq     %r13, %rdi
+    syscall
+    movq     $SYS_EXIT, %rax
+    xorq     %rdi, %rdi
+    syscall
+
+fail:
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    leaq     fail_msg(%rip), %rsi
+    movq     $fail_msg_len, %rdx
+    syscall
+    movq     $SYS_EXIT, %rax
+    movq     $1, %rdi
+    syscall
+
+print_uint:
+    movq     $0, %rdx
+    movq     $10, %rcx
+.ploop:
+    cmpq     %rcx, %rax
+    jb       .psend
+    divq     %rcx
+    pushq    %rax
+    movq     %rdx, %rax
+    jmp      .ploop
+.psend:
+    pushq    %rax
+    movq     $8, %rdx           /* max 8 decimal digits */
+    movq     %rdx, %rsi
+    popq     %rax
+    movq     %rbx, %rbp
+.plloop:
+    popq     %rdx
+    testq    %rdx, %rdx
+    jz       .pdone
+    movq     $10, %rcx
+    divq     %rcx
+    addq     $48, %rdx
+    pushq    %rdx
+    movq     $1, %rdx
+    movq     $SYS_WRITE, %rax
+    movq     $1, %rdi
+    popq     %rsi
+    movq     $1, %rdx
+    syscall
+    movq     %rbp, %rax
+    jmp      .plloop
+.pdone:
+    ret
+
+.section .rodata
+done_msg:
+    .asciz "J7.3: lectures evdev => "
+done_msg_len = . - done_msg
+kb_count:
+    .asciz "keyboard: "
+kb_count_len = . - kb_count
+mouse_count:
+    .asciz "mouse:     "
+mouse_count_len = . - mouse_count
+newline:
+    .byte 10
+fail_msg:
+    .asciz "J7.3: ECHEC lecture evdev"
+fail_msg_len = . - fail_msg

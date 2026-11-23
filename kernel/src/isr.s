@@ -335,8 +335,8 @@ entry_ring3:
     movq %rax, %fs
     movq %rax, %gs
 
-    pushq $0x2b                      # User SS (0x28 | RPL=3)
     pushq %rsi                        # User RSP (stack top of the userland stack)
+    pushq $0x2b                      # User SS (0x28 | RPL=3)
     pushq $0x202                      # User RFLAGS (IF=1 — voir note J7-B2)
     pushq $0x33                       # User CS (0x30 | RPL=3)
     pushq %rdi                        # User RIP (entry point)

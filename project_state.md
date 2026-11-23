@@ -1,0 +1,74 @@
+# État actuel du projet XILI
+
+Mis à jour le 2026-11-16 après les tests BIOS, BusyBox et VFS ext2.
+
+## Résumé
+
+XILI est un noyau x86-64 Rust `no_std` qui démarre sous GRUB Multiboot2,
+initialise la mémoire, les interruptions, un ordonnanceur élémentaire, le
+VFS et des pilotes de démonstration. Il atteint un shell utilisateur
+minimal. Ce n'est pas encore un OS utilisable comme système de bureau.
+`assets/busybox` est présent; `busybox sh -c 'echo …'` passe maintenant le
+smoke test. Cela ne valide pas encore `ls`, `cat`, le mode interactif ni un
+environnement Unix complet.
+
+## Validé dans cette session
+
+- `make test` : BIOS atteint le shell, passe les gates mémoire/ordonnanceur
+  et détecte clavier + souris PS/2.
+- `make test-uefi` : démarrage réussi depuis l'ISO UEFI et l'image ESP.
+- `make test-storage` : lecture/écriture de test IDE + ext2 réussie.
+- `make test-storage` : montage explicite de la racine ext2, lookup/lecture de
+  `/hello.txt` et découverte via `getdents64` passent (`J6.2b`, `J6.3`, `J6.4`).
+- Correction linker : LLD donnait une borne `_kend` au début du noyau; la
+  réservation physique omettait les pages kernel et `paging::build()` les
+  écrasait. Les limites BSS sont dérivées de `ADDR(.bss)`/`SIZEOF(.bss)`.
+- Correction ELF : l'auxv se termine par une paire `AT_NULL` et fournit
+  `AT_RANDOM`; `busybox sh -c` passe maintenant son smoke test.
+- `make test-net` : carte virtio-net détectée (ce test ne valide pas à lui
+  seul DNS, TCP, TLS ni l'accès Internet depuis un processus utilisateur).
+- `make test-j7-cursor` : curseur framebuffer 1024×768 déplacé en QEMU,
+  amplitude vérifiée pixel par pixel.
+- `make test-busybox` : BusyBox statique démarre `sh -c` et son builtin `echo`,
+  qui écrit le marqueur attendu avec les interruptions ring 3 activées. Le test utilise un initrd
+  temporaire sous `/tmp` et ne modifie pas l'initrd par défaut.
+- Correction : les chaînes `argv` sont maintenant après la table initiale
+  sur la pile. Elles ne sont plus écrasées par la croissance de pile de
+  BusyBox. Le test n'échange plus `kernel/src/main.rs` contre un fichier
+  alternatif et le laisse intact même si l'exécution échoue.
+- Correction récente : `translate`/`unmap_page` parcourent désormais les
+  tables via l'alias higher-half, stable même lorsque l'ELF remplace des
+  mappings bas; `mprotect` conserve le bit USER. `make test` passe après
+  ces changements.
+- `make test` et `make test-storage` passent après la correction; 148
+  avertissements Rust restent présents.
+
+## État pratique des jalons
+
+| Domaine | État observé | Manque principal |
+|---|---|---|
+| Boot BIOS/UEFI | Fonctionne dans QEMU | Chargeur GRUB, pas d'essai matériel réel |
+| Mémoire/interruptions | Gates QEMU passent | isolation mémoire/processus et durcissement |
+| Processus/shell | ELF de test et shell minimal démarrent | shell ne fournit pas les commandes usuelles; multitâche incomplet |
+| Userland Linux | Partiel | pas d'image Alpine/BusyBox complète validée, ABI encore incomplète |
+| Réseau | Détection et pilotes/protocoles partiels | test-net ne couvre que la détection; pas de réseau utilisateur complet/TLS |
+| Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent | Permissions, erreurs disque complètes, AHCI/NVMe absents |
+| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2 validés | pas de compositeur, fenêtres, Wayland, DRM/KMS ni GPU accéléré |
+| Compatibilité Windows | expérimental/inachevé | chargeur PE ≠ Wine; pas de Win32 fonctionnel |
+| Matériel réel | non validé | USB, ACPI complet, audio, Wi-Fi, pilotes et installation |
+
+## Priorités conseillées
+
+1. Automatiser des tests fonctionnels séparés pour ELF/syscalls, VFS,
+   evdev et protocoles réseau; éviter que la détection matérielle soit
+   présentée comme une validation fonctionnelle.
+2. Finir le stockage de base : gérer les erreurs E/S et revalider la
+   persistance après redémarrage.
+3. Compléter l'ABI et le VFS : valider `exit`, `ls`, `cat`, puis le mode
+   interactif de `busybox sh` et plusieurs processus.
+4. Stabiliser mémoire, processus, signaux, fichiers et sockets avant
+   d'entamer Wine ou un bureau Wayland.
+5. Continuer J7 avec une API d'entrée utilisateur vérifiée, puis
+   compositeur et gestion des fenêtres. Le test actuel ne garantit que le
+   curseur sous QEMU/OVMF.
+

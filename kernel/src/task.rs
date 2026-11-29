@@ -96,6 +96,13 @@ pub struct Task {
     /// Tâche userland : `saved_rsp` pointe sur un frame iretq, pas sur
     /// un bloc GPR. Le scheduler doit passer par `resume_ring3`.
     pub is_user: bool,
+    /// Racine physique de l'espace d'adressage (0 = espace noyau).
+    /// Chaque tâche userland a la sienne ; le scheduler charge CR3
+    /// avec cette valeur à chaque changement de contexte.
+    pub pml4: u64,
+    /// Contexte sauvegardé au format IRQ (bloc GPR + [vec][err][rip]
+    /// [cs][rflags][rsp][ss]) plutôt qu'au format court `resume_ring3`.
+    pub irq_frame: bool,
 }
 
 /// Tableau des tâches. L'entrée 0 est toujours le noyau principal.
@@ -106,6 +113,8 @@ pub static mut TASKS: [Task; MAX_TASKS] = [
         priority: KERNEL_PRIORITY,
         age: 0,
         is_user: false,
+        pml4: 0,
+        irq_frame: false,
     };
     MAX_TASKS
 ];
@@ -177,6 +186,8 @@ pub unsafe fn create_task(entry: extern "C" fn() -> !, priority: u8) -> usize {
     task.priority = priority;
     task.age = 0;
     task.is_user = false;
+    task.pml4 = 0;
+    task.irq_frame = false;
     id
 }
 
@@ -210,6 +221,98 @@ pub unsafe fn yield_to(task_id: usize) {
         in(reg) rsp,
         options(noreturn)
     );
+}
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Nombre de bascules utilisateur→utilisateur déjà annoncées.
+static USER_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Une tâche utilisateur est active : ne plus faire tourner les
+/// workers noyau (leur frame n'est pas compatible avec un retour
+/// depuis un syscall utilisateur).
+pub static mut USER_RUNNING: bool = false;
+
+/// Taille du bloc sauvegardé par `irq_common` : 15 GPRs (120 octets)
+/// + [vecteur][code d'erreur][rip][cs][rflags][rsp][ss] (56 octets).
+pub const USER_IRQ_BLOCK: usize = GPR_SAVE_SIZE + 7 * 8;
+
+/// Convertit un frame court (format `resume_ring3`) en bloc IRQ,
+/// afin qu'une tâche créée coopérativement puisse être préemptée.
+unsafe fn ensure_irq_frame(task_id: usize) {
+    let task = &mut TASKS[task_id];
+    if task.irq_frame {
+        return;
+    }
+    let short = task.saved_rsp as *const u64;
+    // Lire le frame court AVANT de remettre à zéro la zone : il se
+    // trouve dans les 40 derniers octets du bloc qu'on va écraser.
+    let saved = [
+        core::ptr::read_volatile(short),
+        core::ptr::read_volatile(short.add(1)),
+        core::ptr::read_volatile(short.add(2)),
+        core::ptr::read_volatile(short.add(3)),
+        core::ptr::read_volatile(short.add(4)),
+    ];
+    let top = task.stack.as_ptr() as u64 + TASK_STACK_SIZE as u64;
+    let block = (top - USER_IRQ_BLOCK as u64) as *mut u64;
+    core::ptr::write_bytes(block as *mut u8, 0, USER_IRQ_BLOCK);
+    let frame = block.add(NGPRS);
+    core::ptr::write_volatile(frame, TIMER_VECTOR as u64);   // vecteur
+    core::ptr::write_volatile(frame.add(1), 0);              // erreur
+    for i in 0..5 {
+        core::ptr::write_volatile(frame.add(2 + i), saved[i]);
+    }
+    task.saved_rsp = block as u64;
+    task.irq_frame = true;
+}
+
+/// Préemption timer depuis l'anneau 3.
+///
+/// `gpr_ptr` pointe sur le bloc GPR déposé par `irq_common`, suivi du
+/// cadre complet poussé par le CPU (avec RSP/SS utilisateur). On copie
+/// ce bloc dans la pile de la tâche, puis on rend la main à une autre
+/// tâche utilisateur. `irq_common` charge la valeur retournée dans
+/// RSP, restaure les GPRs et fait `iretq`.
+pub unsafe fn schedule_user(gpr_ptr: u64) -> u64 {
+    let cur = CURRENT;
+    if cur >= MAX_TASKS || !TASKS[cur].is_user {
+        return schedule(gpr_ptr);
+    }
+
+    let top = TASKS[cur].stack.as_ptr() as u64 + TASK_STACK_SIZE as u64;
+    let block = (top - USER_IRQ_BLOCK as u64) as *mut u8;
+    core::ptr::copy_nonoverlapping(gpr_ptr as *const u8, block, USER_IRQ_BLOCK);
+    TASKS[cur].saved_rsp = block as u64;
+    TASKS[cur].irq_frame = true;
+
+    let mut next = MAX_TASKS;
+    for i in 1..NUM_TASKS {
+        if i != cur && TASKS[i].is_user {
+            next = i;
+            break;
+        }
+    }
+    if next == MAX_TASKS {
+        return gpr_ptr;
+    }
+
+    ensure_irq_frame(next);
+    CURRENT = next;
+    let root = TASKS[next].pml4;
+    if root != 0 {
+        crate::mm::paging::switch_to(root);
+    }
+
+    let n = USER_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    if n < 3 {
+        crate::console::print(format_args!(
+            "J3.6: preemption utilisateur {} -> {}\n", cur, next
+        ));
+    } else if n == 3 {
+        crate::console::print(format_args!("J3.6: multitache utilisateur OK\n"));
+    }
+    TASKS[next].saved_rsp
 }
 
 /// Planifie la prochaine tâche — priorité avec aging (anti-starvation).
@@ -285,6 +388,9 @@ pub unsafe fn schedule(current_rsp: u64) -> u64 {
     CURRENT = best;
 
     if is_user {
+        // Charger l'espace d'adressage de la tâche avant le iretq.
+        let root = TASKS[best].pml4;
+        if root != 0 { crate::mm::paging::switch_to(root); }
         // Sauter au stub de reprise avec RSP sur le frame userland.
         unsafe {
             core::arch::asm!(

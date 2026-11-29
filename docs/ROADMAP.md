@@ -100,12 +100,20 @@ J1: noyau charge, mode long actif, console OK.
     aging (anti-starvation).~~ **Fait** : J2.8. Le worker H (prio 0) utilise
     r12 comme sentinelle : '.' = GPRs préservés, '!' = corruption.
 
+11. **Fait (J2.9)** : espace d'adressage PML4 propre par tâche
+    userland, higher-half partagé et moitié basse copiée, bascule de
+    CR3 aux reprises ring 3. Preuve : deux espaces mappent la même VA
+    sur deux pages physiques distinctes (`J2.9: isolation OK` dans
+    `make test` et `make test-uefi`).
+
 **Test d'acceptation**
 - Le noyau affiche la carte mémoire et la quantité de RAM utilisable.
 - Une allocation de 100 Mio réussit puis est libérée.
 - Un accès volontaire à une adresse non mappée déclenche un `#PF` géré,
   pas un triple fault.
 - Boot sur **QEMU UEFI** (`-bios OVMF` ou `-machine q35`).
+- Deux processus peuvent mapper la même adresse virtuelle sur des
+  pages physiques différentes sans se voir (`J2.9: isolation OK`).
 
 **Risques**
 - Complexité du higher-half et des tables de pages → commencer simple
@@ -126,6 +134,9 @@ J1: noyau charge, mode long actif, console OK.
 5. VFS minimal + `initrd` (cpio newc) + `devtmpfs` minimal.
 6. `arch_prctl(ARCH_SET_FS)` + TLS.
 7. `panic` isolé : un processus fautif meurt, le noyau survit.
+8. **Fait (J3.6)** : préemption timer de deux processus ring 3, chacun
+   avec sa PML4. Preuve : `J3.6: multitache utilisateur OK` dans
+   `make test` / `make test-uefi` (bascules 5→4→5 observées).
 
 **Test d'acceptation**
 - `busybox sh` démarre, `ls`, `cat`, `echo` fonctionnent.
@@ -154,6 +165,10 @@ J1: noyau charge, mode long actif, console OK.
 5. `memfd_create`, mémoire partagée, `SCM_RIGHTS`. ⬜
 6. `ioctl` TTY (`TCGETS`, `TCSETS`, `TIOCGWINSZ`). ⬜
 7. Image Alpine montée en `initrd` ou sur disque. ⬜
+8. **Partiel (J4-D)** : BusyBox statique lit un fichier ext2 réel
+   (`cat /hello.txt`) et exécute `sh -c` (builtin `echo`). Portes :
+   `make test-alpine` + `make test-busybox`. `ls` abort encore dans
+   BusyBox (à corriger).
 
 **J4-A (2026-11-05) — syscalls manquants** ✅
 - `lseek` (SEEK_SET/CUR/END), `getdents64` (`struct linux_dirent64`),
@@ -278,21 +293,20 @@ J1: noyau charge, mode long actif, console OK.
   (superblock, inodes, répertoires, fichiers directs + indirect simple).
 - Câblage boot J6.0/J6.1/J6.2 + cible `make test-storage`
   (image 16 Mio, hello.txt -> contenu lu au boot).
-- Reste : AHCI, ext2 écriture, ext4, snapshots, swap.
+- Reste : ext4, snapshots, swap (lecture AHCI validée en J6-E).
 
 **J6-B (2026-11-07) — AHCI init + fsync** ✅
 - AHCI câblé au boot (J6.3) : ich9-ahci détecté (SSTS/SIG), CLB/FIS OK.
 - `fsync`/`fdatasync`/`sync` -> 0 (écritures synchrones directes).
 - Tampons ext2 en statiques (fix stack overflow noyau).
-- Reste : AHCI lecture bout en bout, ext2 écriture, ext4, snapshots, swap.
+- Reste : ext4, snapshots, swap (lecture AHCI validée en J6-E).
 
 **J6-C (2026-11-07) — ext2 écriture persistante** ✅
 - `create_file` câblé au boot : inode + blocs alloués (bitmaps),
   entrée répertoire, relecture OK, persistance après reboot (debugfs).
 - Tampons ext2 factorisés (scratch partagés, seuil BSS noyau).
-- AHCI : init validée (ich9-ahci), lecture DMA à régler, non câblée
-  au boot (casse l'entrée ring3 — layout limite).
-- Reste : AHCI lecture + câblage boot, ext4, snapshots, swap.
+- AHCI : lecture DMA validée en J6-E (auparavant init seulement).
+- Reste : ext4, snapshots, swap.
 
 **J6-D (2026-11-16) — lecture ext2 via VFS** ✅
 - `vfs::lookup` résout les chemins ext2 et retourne des fichiers/répertoires;
@@ -307,6 +321,17 @@ J1: noyau charge, mode long actif, console OK.
   `ADDR(.bss)` et `SIZEOF(.bss)`; le démarrage et le test stockage passent.
 - Permissions et gestion complète des erreurs disque restent à faire; les
   écritures sont traitées par le chemin J6-C.
+
+**J6-E (2026-11-29) — lecture DMA AHCI (SATA) bout en bout** ✅
+- `make test-ahci` : QEMU `ich9-ahci` + disque attaché au port 0, image dont
+  le secteur 0 contient `XILI-AHCI-OK`. Le noyau lit le secteur via une
+  commande `READ DMA EXT` et renvoie les octets exacts (`J6.5`).
+- Trois corrections dans `storage/ahci.rs` : Register FIS H2D conforme (bit
+  device en byte 7, LBA 24..47 en 8..10, compteur en 12..13), buffers DMA
+  alloués sous 1 Gio (`alloc_page_low`) et attente de `FR` avant `ST`. Le bit
+  bus master PCI est aussi forcé (`cmd | 0x07`).
+- Le pilote reste derrière `--features ahci-driver` ; le build par défaut
+  garde l'IDE legacy. NVMe, écriture AHCI et matériel réel restent à faire.
 
 **J4-E (2026-11-16) — démarrage de BusyBox `sh`** 🟡
 - `make test-busybox` lance `busybox sh -c 'echo XILI_BUSYBOX_SH_OK'`;

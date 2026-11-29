@@ -64,7 +64,11 @@ pub unsafe fn init() -> bool {
     let abar_pa = (abar & 0xFFFF_FFF0) as u64;
 
     let cmd = crate::net::virtio_net::pci_read_config(bus, slot, func, 0x04);
-    crate::net::virtio_net::pci_write_config(bus, slot, func, 0x04, cmd | 0x06);
+    // Le DMA AHCI exige le bit bus master (0x04) en plus de l'E/S (0x01) et
+    // de la mémoire (0x02) : sans lui le HBA ne remplit pas le PRDT.
+    crate::net::virtio_net::pci_write_config(bus, slot, func, 0x04, cmd | 0x07);
+    let cmd_rb = crate::net::virtio_net::pci_read_config(bus, slot, func, 0x04);
+    crate::console::print(format_args!("ahci: PCI cmd=0x{:x} -> 0x{:x}\n", cmd, cmd_rb));
 
     let vma = crate::mm::paging::HIGHER_HALF + abar_pa;
     for i in 0..4u64 {
@@ -104,15 +108,15 @@ pub unsafe fn init() -> bool {
     if (ssts & SSTS_DET_MASK) != SSTS_DET_PRESENT {
         crate::console::print(format_args!("ahci: pas de device sur port0
 "));
-        AHCI_READY = true;
-        return true;
+        AHCI_READY = false;
+        return false;
     }
 
     // Allocate command structures
-    CMD_LIST = alloc_page();
-    FIS_BASE = alloc_page();
-    CMD_TABLE = alloc_page();
-    DATA_BUF = alloc_page();
+    CMD_LIST = alloc_page_low();
+    FIS_BASE = alloc_page_low();
+    CMD_TABLE = alloc_page_low();
+    DATA_BUF = alloc_page_low();
     zero_page(CMD_LIST);
     zero_page(FIS_BASE);
     zero_page(CMD_TABLE);
@@ -143,10 +147,16 @@ pub unsafe fn init() -> bool {
     let clbu_rb = mmio_read(port_base + PORT_CLBU);
     crate::console::print(format_args!("ahci: CLB write=0x{:x} readback=0x{:x} upper=0x{:x}\n", CMD_LIST as u32, clb_rb, clbu_rb));
 
-    // 4. Enable FIS receive
+    // 4. Enable FIS receive, puis attendre que FR soit effectivement actif
+    // avant de démarrer le moteur de commandes.
     cmd = mmio_read(port_base + PORT_CMD);
     cmd |= PORT_CMD_FRE;
     mmio_write(port_base + PORT_CMD, cmd);
+    for _ in 0..100000u32 {
+        if mmio_read(port_base + PORT_CMD) & PORT_CMD_FR != 0 {
+            break;
+        }
+    }
 
     // 5. Enable command engine
     cmd = mmio_read(port_base + PORT_CMD);
@@ -160,8 +170,11 @@ pub unsafe fn init() -> bool {
     true
 }
 
-unsafe fn alloc_page() -> u64 {
-    crate::mm::phys::alloc_page().expect("ahci: alloc_page") as u64
+unsafe fn alloc_page_low() -> u64 {
+    // Le HBA fait du DMA avec des adresses physiques ; le CPU relit ces
+    // buffers via leur adresse identity-mappée. Au-dessus de 1 Gio cette
+    // correspondance n'existe pas : forcer une page basse.
+    crate::mm::phys::alloc_page_low().expect("ahci: alloc_page_low") as u64
 }
 
 unsafe fn zero_page(addr: u64) {
@@ -192,25 +205,21 @@ pub unsafe fn read_sector(lba: u64, buf: &mut [u8; 512]) -> bool {
     *cfis.add(1) = 0x80; // C bit
     *cfis.add(2) = 0x25; // READ DMA EXT
     *cfis.add(3) = 0;    // features low
-    // LBA low 32
+    // Register FIS H2D (20 octets = 5 DWORD, CFL=5) :
+    // byte 7 = device (bit 6 = LBA), bytes 8..10 = LBA 24..47,
+    // byte 11 = features high, bytes 12..13 = sector count.
     *cfis.add(4) = (lba & 0xFF) as u8;
     *cfis.add(5) = ((lba >> 8) & 0xFF) as u8;
     *cfis.add(6) = ((lba >> 16) & 0xFF) as u8;
-    *cfis.add(7) = ((lba >> 24) & 0xFF) as u8;
-    *cfis.add(8) = 0x40; // device = LBA mode
-    *cfis.add(9) = 0;    // features high
-    *cfis.add(10) = 0;
-    *cfis.add(11) = 0;
-    // LBA high 32
-    *cfis.add(12) = ((lba >> 32) & 0xFF) as u8;
-    *cfis.add(13) = ((lba >> 40) & 0xFF) as u8;
-    *cfis.add(14) = ((lba >> 48) & 0xFF) as u8;
-    *cfis.add(15) = ((lba >> 56) & 0xFF) as u8;
-    // Count (1 sector)
-    *cfis.add(16) = 1; // count low
-    *cfis.add(17) = 0; // count high
-    *cfis.add(18) = 0;
-    *cfis.add(19) = 0;
+    *cfis.add(7) = 0x40; // device : bit 6 = mode LBA
+    *cfis.add(8) = ((lba >> 24) & 0xFF) as u8;
+    *cfis.add(9) = ((lba >> 32) & 0xFF) as u8;
+    *cfis.add(10) = ((lba >> 40) & 0xFF) as u8;
+    *cfis.add(11) = 0; // features high
+    *cfis.add(12) = 1; // count low (1 secteur)
+    *cfis.add(13) = 0; // count high
+    *cfis.add(14) = 0; // ICC
+    *cfis.add(15) = 0; // control
 
     // PRDT à l'offset 0x80 dans le command table (1 entrée)
     let prdt = (ct + 0x80) as *mut u8;

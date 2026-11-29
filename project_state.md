@@ -48,11 +48,11 @@ environnement Unix complet.
 | Domaine | État observé | Manque principal |
 |---|---|---|
 | Boot BIOS/UEFI | Fonctionne dans QEMU | Chargeur GRUB, pas d'essai matériel réel |
-| Mémoire/interruptions | Gates QEMU passent | isolation mémoire/processus et durcissement |
-| Processus/shell | ELF de test et shell minimal démarrent | shell ne fournit pas les commandes usuelles; multitâche incomplet |
-| Userland Linux | Partiel | pas d'image Alpine/BusyBox complète validée, ABI encore incomplète |
+| Mémoire/interruptions | Gates QEMU passent, isolation J2.9 validée (PML4 par tâche) | allocateur buddy, UEFI maison, durcissement |
+| Processus/shell | ELF de test, shell minimal et préemption J3.6 (2 processus ring 3) démarrent | shell ne fournit pas les commandes usuelles; PID par tâche, wait4 complet |
+| Userland Linux | Partiel : BusyBox `cat` sur ext2 + `sh -c` validés | `ls` abort, Alpine complète, sh interactif |
 | Réseau | Détection et pilotes/protocoles partiels | test-net ne couvre que la détection; pas de réseau utilisateur complet/TLS |
-| Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent | Permissions, erreurs disque complètes, AHCI/NVMe absents |
+| Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent; lecture DMA AHCI (SATA port 0) validée sous QEMU (`make test-ahci`, J6.5) | Permissions, erreurs disque, écriture AHCI, NVMe, matériel réel |
 | Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2 validés | pas de compositeur, fenêtres, Wayland, DRM/KMS ni GPU accéléré |
 | Compatibilité Windows | expérimental/inachevé | chargeur PE ≠ Wine; pas de Win32 fonctionnel |
 | Matériel réel | non validé | USB, ACPI complet, audio, Wi-Fi, pilotes et installation |

@@ -197,6 +197,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         tables.pml4()
     ));
     mm::paging::verify();
+    mm::paging::isolation_probe();
 
     // --- preuve d'exécution en higher-half (J2.3b) ---------------------
     // Le noyau est lié en higher-half : l'adresse de lien d'un symbole
@@ -385,12 +386,22 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // shell d'initialisation (J3/J4). Ne pas agrandir : une pile trop
     // grande collisionne avec le TSS/GDT (voir #GP J3.5 bustab).
     const USER_STACK_BASE: u64 = 0x0000_7fff_ffff_d000;
+    const USER_STACK_PAGES: u64 = 8;
     let user_stack_top = USER_STACK_BASE + 8192;
-    for page in 0..2u64 {
+    for page in 0..USER_STACK_PAGES {
         unsafe {
+            let va = user_stack_top - (USER_STACK_PAGES - page) * 4096;
+            let pa = if page < 2 {
+                stack_phys + page * 4096
+            } else {
+                mm::phys::alloc_page().expect("user stack: OOM") as u64
+            };
+            if page >= 2 {
+                core::ptr::write_bytes((pa + mm::paging::HIGHER_HALF) as *mut u8, 0, 4096);
+            }
             mm::paging::map_page(
-                USER_STACK_BASE + page * 4096,
-                stack_phys + page * 4096,
+                va,
+                pa,
                 mm::paging::PRESENT | mm::paging::WRITABLE | mm::paging::USER | mm::paging::NOEXEC,
             );
         }
@@ -517,6 +528,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     #[cfg(feature = "ahci-driver")]
     if unsafe { crate::storage::ahci::init() } {
         console::print(format_args!("J6.3: AHCI OK\n"));
+        // Gate J6.5 : une lecture DMA réelle doit ramener les octets écrits
+        // dans le secteur 0 de l'image SATA attachée au port 0.
+        let mut abuf = [0u8; 512];
+        if unsafe { crate::storage::ahci::read_sector(0, &mut abuf) } {
+            let txt = core::str::from_utf8(&abuf[..12]).unwrap_or("?");
+            console::print(format_args!("J6.5: AHCI lecture OK: {}\n", txt));
+        } else {
+            console::print(format_args!("J6.5: AHCI lecture echec\n"));
+        }
     }
 
     // Flag pour booter depuis le disque ext2 si present.
@@ -579,13 +599,31 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             run_initrd_elf(userland, user_stack_top);
         } else {
             #[cfg(feature = "busybox-smoke")]
-            run_initrd_elf_with_args(
-                "busybox",
-                &["busybox", "sh", "-c", "echo XILI_BUSYBOX_SH_OK"],
-                user_stack_top,
-            );
+            {
+                // Commande BusyBox choisie à la compilation. On garde des
+                // tableaux littéraux : construire argv depuis une chaîne
+                // `option_env!` cassait la pile initiale du userland.
+                let argv: &[&str] = match option_env!("XILI_BUSYBOX_CMD") {
+                    Some("cat") => &["busybox", "cat", "/hello.txt"],
+                    Some("ls") => &["busybox", "ls", "/"],
+                    Some("shell_ls") => &["busybox", "sh", "-c", "ls /"],
+                    _ => &["busybox", "sh", "-c", "echo XILI_BUSYBOX_SH_OK"],
+                };
+                run_initrd_elf_with_args("busybox", argv, user_stack_top);
+            }
             #[cfg(not(feature = "busybox-smoke"))]
-            run_initrd_elf("shell.elf", user_stack_top);
+            {
+                // J3.6 : un second processus utilisateur, prêt avant le
+                // shell. Le timer préempte ensuite entre les deux.
+                if let Some(id) = unsafe {
+                    syscall::spawn_user(b"spin.elf", USER_STACK_BASE + 8192)
+                } {
+                    console::print(format_args!(
+                        "J3.6: second processus utilisateur (tache {}) pret\n", id
+                    ));
+                }
+                run_initrd_elf("shell.elf", user_stack_top);
+            }
         }
     }
 
@@ -679,6 +717,7 @@ fn run_ext2_elf_static(prog_ino: u32, interp_ino: Option<u32>, name: &str, user_
         if task_id < crate::task::MAX_TASKS {
             crate::syscall::register_user_task(task_id, entry, stack_top);
             crate::syscall::USER_TASK_ID = task_id;
+            crate::task::CURRENT = task_id;
         }
     }
     unsafe { entry_ring3(entry, stack_top) };
@@ -764,6 +803,12 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
         if task_id < crate::task::MAX_TASKS {
             crate::syscall::register_user_task(task_id, entry, stack_top);
             crate::syscall::USER_TASK_ID = task_id;
+            // En mode multitâche (J3.6), CURRENT doit désigner le
+            // processus en cours. En smoke test mono-processus, on
+            // garde l'ancien comportement (CURRENT = tâche noyau 0).
+            if crate::task::USER_RUNNING {
+                crate::task::CURRENT = task_id;
+            }
         }
         asm!("sti");
 
@@ -777,11 +822,15 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
             let rip = unsafe { *frame.add(0) };
             let cs  = unsafe { *frame.add(1) };
             let rflags = unsafe { *frame.add(2) };
-            let ss  = unsafe { *frame.add(3) };
-            let user_rsp = unsafe { *frame.add(4) };
+            let user_rsp = unsafe { *frame.add(3) };
+            let ss  = unsafe { *frame.add(4) };
             console::print(format_args!("DEBUG frame iretq: rip=0x{rip:016x} cs=0x{cs:016x} rflags=0x{rflags:016x} ss=0x{ss:016x} user_rsp=0x{user_rsp:016x}\n"));
+            let root = crate::task::TASKS[task_id].pml4;
+            if root != 0 {
+                mm::paging::switch_to(root);
+            }
             core::arch::asm!(
-                "mov {0}, rsp",
+                "mov rsp, {0}",
                 "jmp resume_ring3",
                 in(reg) saved_rsp,
                 options(noreturn)

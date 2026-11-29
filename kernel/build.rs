@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rustc-env=XILI_INITRD={}", initrd.display());
     println!("cargo:rerun-if-changed={}", initrd.display());
     println!("cargo:rerun-if-env-changed=XILI_INITRD");
+    println!("cargo:rerun-if-env-changed=XILI_BUSYBOX_CMD");
 
     // Linker script (layout higher-half, BSS, symboles _bss_start/_bss_end/_kend)
     let kernel_linker = format!("{}/linker.ld", manifest_dir);

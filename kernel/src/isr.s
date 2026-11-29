@@ -335,11 +335,11 @@ entry_ring3:
     movq %rax, %fs
     movq %rax, %gs
 
-    pushq %rsi                        # User RSP (stack top of the userland stack)
-    pushq $0x2b                      # User SS (0x28 | RPL=3)
-    pushq $0x202                      # User RFLAGS (IF=1 — voir note J7-B2)
-    pushq $0x33                       # User CS (0x30 | RPL=3)
-    pushq %rdi                        # User RIP (entry point)
+    pushq $0x2b                      # User SS (0x28 | RPL=3)   ← 1er push (pile la plus haute)
+    pushq %rsi                        # User RSP (stack top)    ← 2e push
+    pushq $0x202                      # User RFLAGS (IF=1)    ← 3e push
+    pushq $0x33                       # User CS (0x30 | RPL=3) ← 4e push
+    pushq %rdi                        # User RIP (entry point) ← 5e push (pile la plus basse, lu 1er par iretq)
     # Au retour en anneau 3, on fournit les registres de l'entry point
     # de l'espace utilisateur au format C numérique (Linux ABI) : celui
     # que glibc/les binaires statiques attendent pour leur _start —

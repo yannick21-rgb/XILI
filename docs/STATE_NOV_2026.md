@@ -16,7 +16,7 @@
 | J3 Processus/shell | ✅ | chargement shell.elf, "J4: shell pret", "Hello from user program" |
 | J4 Userland | 🔄 | busybox smoke validé (test-busybox), glibc/Android pas encore |
 | J5 Réseau | ✅ partiel | virtio-net détecté, serveur TCP, pas de stack utilisateur |
-| J6 Stockage | ✅ | IDE + ext2 root mount, lookup/reads/getdents64, écriture persistante |
+| J6 Stockage | ✅ | IDE + ext2 root mount, lookup/reads/getdents64, écriture persistante, lecture DMA AHCI port 0 (`make test-ahci`, `J6.5`) |
 || J7 Graphique + entrée | 🔄 J7.2/J7.3 **faits & vérifiés** | `make test` (PS/2 OK) + `python3 tools/test-j7d.py` **TEST J7.3 OK** : lecture évdev `/dev/input/event11/12` depuis userland. J7.4+ (compositeur/windows) en cours |
 | J8 Wine/Windows | ⬜ | pas commencé (mmap + futex + Wine à faire) |
 | J9 32 bits/WoW64 | ⬜ | pas commencé |
@@ -32,12 +32,14 @@
     `fcntl(F_SETFL, O_NONBLOCK)`, boucle `MAX_LOOPS` lectures non-bloquantes,
     imprime `probe_j7d: OK`, `keyboard: N`, `mouse: M` (exit code 0).
 
+- **J6.5 (AHCI) validé** : `make test-ahci` → `TEST OK — J6.5 AHCI lecture DMA (SATA port 0)`, secteur 0 relu exactement (`XILI-AHCI-OK`). FIS H2D corrigée, buffers DMA sous 1 Gio, attente `FR` avant `ST`.
+
 ## Ce manque quand même (pour un OS utilisable)
 
 - Userland Unix complet (glibc/Android binfmt), pas d'image Alpine validée.
 - Mémoire isolation / protection / signaux / futex / threads.
 - Réseau réel (sockets utilisateur, DNS, TLS).
-- Permissions disques, NVMe/AHCI NVMe, erreurs E/S complètes.
+- Permissions disques, NVMe, écriture AHCI, erreurs E/S complètes.
 - Compositeur, fenêtres, événements clavier/souris → **J7.4 à 7.x**.
 - USB, ACPI, audio, Wi-Fi, matériel réel (aucun test sur du vrai matériel).
 - Wine pour J8 (chargeur PE ≠ Wine), 32 bits pour J9.
@@ -55,7 +57,7 @@
 
 - `make test` — passe (bien sûr, le critère le plus important).
 - `cargo check -p kernel` — compile vite.
-- `make test-storage` / `make test-net` / `make test-busybox` — sous-tests par domaine.
+- `make test-storage` / `make test-net` / `make test-busybox` / `make test-ahci` / `make test-alpine` — sous-tests par domaine.
 - `make test-j7-cursor` — preuve du curseur (screendump + QMP).
 
 ## Remarques

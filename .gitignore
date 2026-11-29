@@ -10,6 +10,12 @@ assets/*.bin
 tools/*.elf
 tools/*.o
 tools/*.bin
+/tools/a.out
+/tools/t3
+/tools/probe_j7d
+/tools/wm_demo
+/tools/xili-test-initrd.cpio
+/home/
 __pycache__/
 *.pyc
 *.bak

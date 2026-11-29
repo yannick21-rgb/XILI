@@ -32,7 +32,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-net test-busybox clean
+.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-net test-storage test-ahci test-busybox clean
 
 all: iso
 
@@ -112,6 +112,7 @@ test: iso
 	@sed -i 's/^2\.3: tables de pages/J2.3: tables de pages/; s/^2\.4: allocateur/J2.4: allocateur/; s/^2\.5: IDT/J2.5: IDT/; s/^2\.5c: allocateur/J2.5c: allocateur/; s/^2\.6: PIC/J2.6: PIC/; s/^2\.6b: timer/J2.6b: timer/; s/^2\.7: planificateur/J2.7: planificateur/; s/^2\.7b: planificateur/J2.7b: planificateur/; s/^2\.8: scheduler/J2.8: scheduler/; s/^1: noyau charge/J1: noyau charge/' $(LOG)
 	@grep -q "J1: noyau charge" $(LOG) && grep -q "J2.3: tables de pages" $(LOG) \
 	  && grep -q "higher-half : OK" $(LOG) \
+	  && grep -q "J2.9: isolation OK" $(LOG) \
 	  && grep -q "J2.4: allocateur physique bitmap - OK" $(LOG) \
 	  && grep -q "J2.5: IDT + exceptions" $(LOG) \
 	  && grep -q "J2.5c: allocateur noyau slab kmalloc/kfree - OK" $(LOG) \
@@ -121,6 +122,7 @@ test: iso
 	  && grep -q "J2.7b: planificateur + GPR" $(LOG) \
 	  && grep -q "J2.8: scheduler priorites + GPR" $(LOG) \
 	  && grep -q "J3.4: VFS + /dev pret" $(LOG) \
+	  && grep -q "J3.6: multitache utilisateur OK" $(LOG) \
 	  && grep -q "J3.5: chargement de 'shell.elf' depuis l'initrd" $(LOG) \
 	  && grep -q "J4: shell pret" $(LOG) \
 	  && grep -q "Hello from user program" $(LOG) \
@@ -130,7 +132,7 @@ test: iso
 	  && grep -q "J7.2: PS/2 init end" $(LOG) \
 	  && grep "TH" $(LOG) >/dev/null \
 	  && ! grep -qi "panic" $(LOG) \
-	  && echo "TEST OK — BIOS (J1 + J2.3 + J2.3b + J2.4 + J2.5 + J2.5c + J2.6 + J2.6b + J2.7 + J2.7b + J2.8 + J3.4 + shell ELF minimal + PS/2 J7.2/J7.3)" \
+	  && echo "TEST OK — BIOS (J1 + J2.3 + J2.3b + J2.4 + J2.9 + J2.5 + J2.5c + J2.6 + J2.6b + J2.7 + J2.7b + J2.8 + J3.4 + J3.6 + shell ELF minimal + PS/2 J7.2/J7.3)" \
 	  || (echo "TEST ECHEC"; tail -40 $(LOG); exit 1)
 
 # J6 : stockage IDE + ext2 — le disque ext2 de test doit contenir
@@ -146,6 +148,29 @@ test-storage: iso
 	  && grep -q "J6.4: ext2 getdents64 OK" $(LOG) \
 	  && echo "TEST OK — J6 IDE + ext2 root mount + VFS lookup/read/getdents64" \
 	  || (echo "TEST ECHEC (J6)"; grep -a "J6\|ext2:" $(LOG) | head -20; exit 1)
+
+# J6.5 : lecture DMA AHCI (SATA) — disque branché sur ich9-ahci, pas sur IDE.
+# Le marqueur "XILI-AHCI-OK" est écrit dans le secteur 0 de l'image et doit
+# revenir intact via une commande READ DMA EXT.
+test-ahci:
+	@if [ ! -f /tmp/xili-ahci-disk.img ]; then \
+	  dd if=/dev/zero of=/tmp/xili-ahci-disk.img bs=1M count=16 2>/dev/null; \
+	  printf 'XILI-AHCI-OK' | dd of=/tmp/xili-ahci-disk.img bs=1 seek=0 conv=notrunc 2>/dev/null; \
+	fi
+	@RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features ahci-driver >/dev/null
+	@rm -rf /tmp/xili-ahci-iso
+	@mkdir -p /tmp/xili-ahci-iso/boot/grub
+	@cp $(KERNEL) /tmp/xili-ahci-iso/boot/kernel
+	@cp boot/grub.cfg /tmp/xili-ahci-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o /tmp/xili-ahci.iso /tmp/xili-ahci-iso >/dev/null
+	@timeout 70 qemu-system-x86_64 -machine q35 -cdrom /tmp/xili-ahci.iso -m 512M -nographic -no-reboot \
+	  -drive format=raw,file=/tmp/xili-ahci-disk.img,if=none,id=ahci0 \
+	  -device ich9-ahci,id=ahci \
+	  -device ide-hd,drive=ahci0,bus=ahci.0 > /tmp/xili-ahci.log 2>&1 || true
+	@grep -q "J6.3: AHCI OK" /tmp/xili-ahci.log \
+	  && grep -q "J6.5: AHCI lecture OK: XILI-AHCI-OK" /tmp/xili-ahci.log \
+	  && echo "TEST OK — J6.5 AHCI lecture DMA (SATA port 0)" \
+	  || (echo "TEST ECHEC (J6.5 AHCI)"; grep -a "ahci:\|J6\." /tmp/xili-ahci.log | head -30; exit 1)
 
 test-net: iso
 	@timeout 60 qemu-system-x86_64 -cdrom $(ISO) -m 512M -nographic -no-reboot \
@@ -176,33 +201,37 @@ test-uefi: iso-uefi esp
 	@timeout 60 $(QEMU_UEFI) -cdrom $(UEFI_ISO) -m 512M -nographic -no-reboot > $(UEFI_LOG) 2>&1 || true
 	@grep -q "J1: noyau charge" $(UEFI_LOG) && grep -q "J2.3: tables de pages" $(UEFI_LOG) \
 	  && grep -q "higher-half : OK" $(UEFI_LOG) \
+	  && grep -q "J2.9: isolation OK" $(UEFI_LOG) \
 	  && grep -q "J2.4: allocateur physique bitmap - OK" $(UEFI_LOG) \
 	  && grep -q "J2.5c: allocateur noyau slab kmalloc/kfree - OK" $(UEFI_LOG) \
 	  && grep -q "J2.7: planificateur priorite" $(UEFI_LOG) \
 	  && grep -q "J2.7b: planificateur + GPR" $(UEFI_LOG) \
 	  && grep -q "J2.8: scheduler priorites + GPR" $(UEFI_LOG) \
   && grep -q "J3.4: VFS + /dev pret" $(UEFI_LOG) \
+	  && grep -q "J3.6: multitache utilisateur OK" $(UEFI_LOG) \
 	  && grep -qF "J7.2: controller self-test = 0x55 (OK)" $(UEFI_LOG) \
 	  && grep -q "J7.3: PS/2 souris detectee" $(UEFI_LOG) \
 	  && grep "TH" $(UEFI_LOG) >/dev/null \
 	  && ! grep -q "!" $(UEFI_LOG) \
-	  && echo "TEST OK — UEFI ISO (J1 + J2.3 + J2.3b + J2.4 + J2.5c + J2.7 + J2.7b + J2.8 + J7.2/J7.3 PS/2)" \
+	  && echo "TEST OK — UEFI ISO (J1 + J2.3 + J2.3b + J2.4 + J2.9 + J2.5c + J2.7 + J2.7b + J2.8 + J7.2/J7.3 PS/2)" \
 	  || (echo "TEST UEFI ECHEC (ISO)"; tail -40 $(UEFI_LOG); exit 1)
 	@cp $(OVMF_VARS) ovmf-vars.fd
 	@timeout 60 $(QEMU_UEFI) -drive format=raw,file=$(ESP_IMG) -m 512M -nographic -no-reboot > $(UEFI_LOG) 2>&1 || true
 	@grep -q "J1: noyau charge" $(UEFI_LOG) && grep -q "J2.3: tables de pages" $(UEFI_LOG) \
 	  && grep -q "higher-half : OK" $(UEFI_LOG) \
+	  && grep -q "J2.9: isolation OK" $(UEFI_LOG) \
 	  && grep -q "J2.4: allocateur physique bitmap - OK" $(UEFI_LOG) \
 	  && grep -q "J2.5c: allocateur noyau slab kmalloc/kfree - OK" $(UEFI_LOG) \
 	  && grep -q "J2.7: planificateur priorite" $(UEFI_LOG) \
 	  && grep -q "J2.7b: planificateur + GPR" $(UEFI_LOG) \
 	  && grep -q "J2.8: scheduler priorites + GPR" $(UEFI_LOG) \
   && grep -q "J3.4: VFS + /dev pret" $(UEFI_LOG) \
+	  && grep -q "J3.6: multitache utilisateur OK" $(UEFI_LOG) \
 	  && grep -qF "J7.2: controller self-test = 0x55 (OK)" $(UEFI_LOG) \
 	  && grep -q "J7.3: PS/2 souris detectee" $(UEFI_LOG) \
 	  && grep "TH" $(UEFI_LOG) >/dev/null \
 	  && ! grep -q "!" $(UEFI_LOG) \
-	  && echo "TEST OK — UEFI ESP (J1 + J2.3 + J2.3b + J2.4 + J2.5c + J2.7 + J2.7b + J2.8 + J7.2/J7.3 PS/2)" \
+	  && echo "TEST OK — UEFI ESP (J1 + J2.3 + J2.3b + J2.4 + J2.9 + J2.5c + J2.7 + J2.7b + J2.8 + J7.2/J7.3 PS/2)" \
 	  || (echo "TEST UEFI ECHEC (ESP)"; tail -40 $(UEFI_LOG); exit 1)
 
 # Preuve J7-B2 : le curseur logiciel suit bien la souris.
@@ -231,6 +260,22 @@ test-busybox:
 	@grep -q "XILI_BUSYBOX_SH_OK" /tmp/xili-busybox.log \
 	  && echo "TEST OK — BusyBox statique (sh -c + builtin echo)" \
 	  || (echo "TEST ECHEC — BusyBox sh"; tail -40 /tmp/xili-busybox.log; exit 1)
+
+# J4-D/Alpine : BusyBox statique lit un vrai fichier ext2.
+# (`ls` est encore en échec : abort interne BusyBox — hors de cette porte.)
+test-alpine:
+	@python3 tools/mk-initrd.py /tmp/xili-alpine-initrd.cpio assets/busybox
+	@if [ ! -f /tmp/xili-disk.img ]; then dd if=/dev/zero of=/tmp/xili-disk.img bs=1M count=16 2>/dev/null && mkfs.ext2 -q /tmp/xili-disk.img && echo "hello from ext2 disk" > /tmp/hello.txt && echo "write /tmp/hello.txt hello.txt" | debugfs -w /tmp/xili-disk.img 2>/dev/null; fi
+	@rm -rf /tmp/xili-alpine-iso
+	@mkdir -p /tmp/xili-alpine-iso/boot/grub
+	@cp boot/grub.cfg /tmp/xili-alpine-iso/boot/grub/grub.cfg
+	@XILI_INITRD=/tmp/xili-alpine-initrd.cpio XILI_BUSYBOX_CMD=cat RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke >/dev/null 2>&1
+	@cp $(KERNEL) /tmp/xili-alpine-iso/boot/kernel
+	@grub-mkrescue -o /tmp/xili-alpine.iso /tmp/xili-alpine-iso >/dev/null
+	@timeout 30 qemu-system-x86_64 -cdrom /tmp/xili-alpine.iso -m 512M -nographic -no-reboot \
+	  -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > /tmp/xili-alpine-cat.log 2>&1 || true
+	@python3 tools/check-alpine.py /tmp/xili-alpine-cat.log cat
+	@echo "TEST OK — Alpine BusyBox (cat /hello.txt sur ext2)"
 
 clean:
 	cargo clean

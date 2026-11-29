@@ -193,14 +193,18 @@ pub extern "C" fn handle_irq(gpr_ptr: u64) -> u64 {
     // le charge, pop les GPRs, et iretq, restaurant le contexte suivant.
     // Pour les autres IRQ, on renvoie gpr_ptr (pas de switch).
     //
-    // J7-B2 : en anneau 3 (IF=1 depuis entry_ring3), on ne planifie PAS.
-    // Les tâches userland restent coopératives (reprise via syscall) :
-    // schedule() ne connaît pas le format du contexte R3 (bloc GPR vs
-    // frame iretq) et une bascule ici laisserait le shell suspendu sans
-    // reprise. Les IRQ (timer/clavier/souris) sont servies en R3, mais
-    // sans préemption.
-    if f.vector == 32 && (f.cs & 3) != 3 {
-        return unsafe { crate::task::schedule(gpr_ptr) };
+    // J3.6 : préemption des tâches utilisateur. Le CPU a poussé
+    // RSP/SS utilisateur au-dessus du cadre IRQ : on peut sauvegarder
+    // le contexte complet et reprendre une autre tâche ring 3.
+    // Tant qu'un utilisateur est actif, les workers noyau sont figés :
+    // leur contexte ne peut pas être repris depuis un syscall ring 3.
+    if f.vector == 32 {
+        if (f.cs & 3) == 3 {
+            return unsafe { crate::task::schedule_user(gpr_ptr) };
+        }
+        if !unsafe { crate::task::USER_RUNNING } {
+            return unsafe { crate::task::schedule(gpr_ptr) };
+        }
     }
 
     gpr_ptr

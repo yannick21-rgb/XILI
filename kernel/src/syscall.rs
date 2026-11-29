@@ -86,6 +86,17 @@ const SYS_CLOSE: u64 = 3;
 const SYS_EXIT: u64 = 60;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_GETPID: u64 = 39;
+const SYS_SENDFILE: u64 = 40;
+const SYS_WRITEV: u64 = 20;
+const SYS_TIME: u64 = 201;
+const SYS_GETUID: u64 = 102;
+const SYS_GETPPID: u64 = 110;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 106;
+const SYS_GETEGID: u64 = 105;
+const SYS_READLINKAT: u64 = 267;
+const SYS_PRLIMIT64: u64 = 302;
+const SYS_RSEQ: u64 = 334;
 const SYS_GETTID: u64 = 186;
 const SYS_BRK: u64 = 12;
 const SYS_MMAP: u64 = 9;
@@ -360,6 +371,9 @@ fn sys_fork(gpr_ptr: u64) -> i64 {
         child_task.is_user = true;
         child_task.priority = 2;
         child_task.age = 0;
+        // Espace d'adressage propre : le parent et l'enfant peuvent
+        // mapper la même VA sur des pages physiques différentes.
+        child_task.pml4 = crate::mm::paging::create_user_space();
 
         // Dans le parent, RAX = pid de l'enfant.
         set_gpr(gpr_ptr, SYS_RAX, pid as u64);
@@ -379,6 +393,8 @@ pub extern "C" fn user_task_entry() -> ! {
     unsafe {
         let task_id = task::CURRENT;
         let rsp = task::TASKS[task_id].saved_rsp;
+        let root = task::TASKS[task_id].pml4;
+        if root != 0 { crate::mm::paging::switch_to(root); }
 
         core::arch::asm!(
             "mov rsp, {0}",
@@ -397,6 +413,8 @@ pub extern "C" fn fork_child_entry() -> ! {
     unsafe {
         let child_task_id = task::CURRENT;
         let rsp = task::TASKS[child_task_id].saved_rsp;
+        let root = task::TASKS[child_task_id].pml4;
+        if root != 0 { crate::mm::paging::switch_to(root); }
 
         core::arch::asm!(
             "mov rsp, {0}",
@@ -436,6 +454,11 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
     let user_rsp = core::ptr::read_volatile((gpr_ptr + 112) as *const u64);
 
     let task = &mut task::TASKS[task_id];
+    // Un contexte déjà sauvegardé au format IRQ par une préemption ne
+    // doit pas être écrasé par un frame court (les deux se chevauchent).
+    if task.irq_frame {
+        return;
+    }
     let stack_top = task.stack.as_ptr() as u64 + task::TASK_STACK_SIZE as u64;
 
     // Frame iretq en haut de pile : [rip][cs][rflags][rsp][ss].
@@ -456,26 +479,71 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
 // courante. Le `syscall` qui a déclenché l'enregistrement reprendra
 // sur ce frame.
 pub unsafe fn register_user_task(task_id: usize, user_rip: u64, user_rsp: u64) {
+    // Un espace par tâche userland : les mappings ELF déjà posés dans
+    // l'espace courant sont copiés, puis CR3 chargé avant le iretq.
+    if crate::task::TASKS[task_id].pml4 == 0 {
+        crate::task::TASKS[task_id].pml4 = crate::mm::paging::create_user_space();
+    }
     let task = &mut task::TASKS[task_id];
     let stack_top = task.stack.as_ptr() as u64 + task::TASK_STACK_SIZE as u64;
 
-    // Frame iretq en haut de pile : [rip][cs][rflags][ss][rsp].
-    // iretq pop order (RIP, CS, RFLAGS, SS, RSP) :
-    // offset 0 = rip, 8 = cs, 16 = rflags, 24 = ss, 32 = rsp.
+    // Frame iretq en haut de pile : [rip][cs][rflags][rsp][ss].
+    // iretq pop order (RIP, CS, RFLAGS, RSP, SS) :
+    // offset 0 = rip, 8 = cs, 16 = rflags, 24 = rsp, 32 = ss.
     let rsp = stack_top - 40;
     let frame = rsp as *mut u64;
     core::ptr::write_volatile(frame.add(0), user_rip);   // rip
     core::ptr::write_volatile(frame.add(1), 0x33);       // cs = USER_CS|RPL3
     core::ptr::write_volatile(frame.add(2), 0x202);      // rflags = IF
-    core::ptr::write_volatile(frame.add(3), 0x2b);       // ss = USER_DS|RPL3
-    core::ptr::write_volatile(frame.add(4), user_rsp);   // rsp = ring-3 stack top
+    core::ptr::write_volatile(frame.add(3), user_rsp);   // rsp = ring-3 stack top
+    core::ptr::write_volatile(frame.add(4), 0x2b);       // ss = USER_DS|RPL3
 
     task.saved_rsp = rsp;
     task.priority = 1;
     task.age = 0;
     task.is_user = true;
+    task.irq_frame = false;
     TASK_STATE[task_id] = 0; // Running
     CTXS[task_id] = None;
+}
+
+/// Crée une tâche utilisateur prête à tourner, avec son propre espace
+/// d'adressage, en chargeant un ELF depuis l'initrd. L'espace courant
+/// est restauré avant le retour (utilisé au démarrage pour lancer
+/// plusieurs processus avant de céder la main au premier).
+pub unsafe fn spawn_user(name: &[u8], stack_base: u64) -> Option<usize> {
+    let saved_root = crate::mm::paging::current_root();
+    // Dès que le second utilisateur est créé, figer les workers noyau :
+    // un tick tombant pendant le chargement ne doit pas planifier un
+    // worker dont le frame serait repris depuis le futur shell.
+    crate::task::USER_RUNNING = true;
+    let space = crate::mm::paging::create_user_space();
+    crate::mm::paging::switch_to(space);
+
+    // Pile utilisateur propre : deux pages fraîches sous `stack_top`,
+    // afin que le nouveau processus ne partage pas la pile du shell.
+    for i in 0..2u64 {
+        let pa = crate::mm::phys::alloc_page().expect("spawn_user: OOM stack") as u64;
+        crate::mm::paging::map_page(
+            stack_base - 8192 + i * 4096,
+            pa,
+            crate::mm::paging::PRESENT
+                | crate::mm::paging::WRITABLE
+                | crate::mm::paging::USER
+                | crate::mm::paging::NOEXEC,
+        );
+    }
+
+    let (entry, stack) = load_from_initrd(name, stack_base)?;
+    let id = crate::task::create_task(user_task_entry, 2);
+    if id >= crate::task::MAX_TASKS {
+        crate::mm::paging::switch_to(saved_root);
+        return None;
+    }
+    crate::task::TASKS[id].pml4 = space;
+    register_user_task(id, entry, stack);
+    crate::mm::paging::switch_to(saved_root);
+    Some(id)
 }
 
 /// Charge un ELF depuis l'initrd et retourne (entry, stack_top).
@@ -483,7 +551,7 @@ pub unsafe fn register_user_task(task_id: usize, user_rip: u64, user_rsp: u64) {
 /// Si le binaire a un `PT_INTERP`, l'interpréteur est chargé à son tour
 /// et c'est son point d'entrée qui est retourné (avec `AT_BASE` dans
 /// l'auxv). Sinon, c'est le point d'entrée du binaire lui-même.
-unsafe fn load_from_initrd(name: &[u8], stack_top: u64) -> Option<(u64, u64)> {
+pub unsafe fn load_from_initrd(name: &[u8], stack_top: u64) -> Option<(u64, u64)> {
     let (data, size) = crate::initrd::find(name)?;
     let elf_data = core::slice::from_raw_parts(data, size);
     let elf_info = crate::elf::load_elf(elf_data)?;
@@ -536,22 +604,28 @@ fn sys_execve(filename: u64, _argv: u64, _envp: u64) -> i64 {
 
     // J4-C : execve remplace l'image — invalider tout contexte suspendu
     // du processus courant (il repart à entry, RAX/registres frais).
-    unsafe {
+    let cur = unsafe {
         let cur = if USER_TASK_ID != 0 { USER_TASK_ID } else { task::CURRENT };
         if cur < task::MAX_TASKS {
             CTXS[cur] = None;
             TASK_STATE[cur] = 0;
         }
-    }
+        cur
+    };
 
-    // Reprise en anneau 3 : le frame iretq a été préparé par
-    // `register_user_task` (appelée avant), `saved_rsp` pointe dessus.
-    // On se branche directement sur `resume_ring3` qui fait l'iretq.
+    // Le frame iretq doit être reconstruit pour la NOUVELLE image :
+    // sans cela, resume_ring3 reprend sur le RIP du shell après son
+    // syscall execve, et le programme chargé ne démarre jamais.
+    unsafe { register_user_task(cur, entry, stack_top) };
+
+    // Reprise en anneau 3 sur le frame du nouveau programme.
     unsafe {
+        let root = crate::task::TASKS[cur].pml4;
+        if root != 0 { crate::mm::paging::switch_to(root); }
         core::arch::asm!(
-            "mov {0}, rsp",
+            "mov rsp, {0}",
             "jmp resume_ring3",
-            in(reg) crate::task::TASKS[USER_TASK_ID].saved_rsp,
+            in(reg) crate::task::TASKS[cur].saved_rsp,
             options(noreturn)
         );
     }
@@ -660,6 +734,9 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
 
     // Adresse de base de l'espace mmap utilisateur (au-dessus du tas).
     const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
+    /// Prochain bloc mmap (les appels successifs ne doivent pas se
+    /// superposer : BusyBox `ls` en demande plusieurs).
+    static mut MMAP_NEXT: u64 = MMAP_BASE;
 
     let rounded_len = match length.checked_add(0xFFF) {
         Some(value) => value & !0xFFF,
@@ -685,7 +762,7 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
             addr
         }
     } else {
-        MMAP_BASE
+        unsafe { MMAP_NEXT }
     };
 
     let map_len = match num_pages.checked_mul(0x1000) {
@@ -694,6 +771,9 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
     };
     if base >= USER_SPACE_TOP || map_len > USER_SPACE_TOP - base {
         return -22;
+    }
+    if base == unsafe { MMAP_NEXT } {
+        unsafe { MMAP_NEXT = base + map_len + 0x1000 }; // page de garde incluse
     }
 
     // Allouer et mapper chaque page.
@@ -707,12 +787,15 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
     // L'espace utilisateur doit être accessible en ring 3.
     flags_page |= crate::mm::paging::USER;
 
+    // Une page de garde : musl/BusyBox écrit parfois quelques octets
+    // au-delà de la taille demandée (memset SSE aligné sur 16 octets).
+    let alloc_pages = num_pages + 1;
     let mut paddrs: [u64; 64] = [0; 64];
-    if num_pages > paddrs.len() as u64 {
+    if alloc_pages > paddrs.len() as u64 {
         return -12; // -ENOMEM : zone trop grande pour ce stade
     }
 
-    for i in 0..num_pages {
+    for i in 0..alloc_pages {
         let paddr = match crate::mm::phys::alloc_page() {
             Some(p) => p as u64,
             None => {
@@ -735,7 +818,7 @@ fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: i64, offset: u64)
         paddrs[i as usize] = paddr;
     }
 
-    for i in 0..num_pages {
+    for i in 0..alloc_pages {
         let vaddr = base + i * 0x1000;
         unsafe {
             crate::mm::paging::map_page(vaddr, paddrs[i as usize], flags_page);
@@ -1004,6 +1087,58 @@ fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
 /// Délègue à `vfs::read`, qui appelle le pilote approprié selon le
 /// descripteur. Pour fd=0 (TTY), `dev_tty_read` lit sur le port série
 /// et bloque tant qu'aucun octet n'est disponible.
+/// `writev(fd, iov, iovcnt)` — écriture vectorisée utilisée par le
+/// stdio de BusyBox (`ls` notamment).
+fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> i64 {
+    if iovcnt == 0 || iovcnt > 16 {
+        return if iovcnt == 0 { 0 } else { -22 };
+    }
+    if !user_buf_ok(iov, iovcnt * 16) {
+        return -14; // -EFAULT
+    }
+    let mut done = 0usize;
+    for i in 0..iovcnt as usize {
+        let base = unsafe { core::ptr::read_volatile((iov + i as u64 * 16) as *const u64) };
+        let len = unsafe { core::ptr::read_volatile((iov + i as u64 * 16 + 8) as *const u64) };
+        if len == 0 { continue; }
+        if !user_buf_ok(base, len) { return -14; }
+        match unsafe { crate::vfs::write(fd as usize, base as *const u8, len as usize) } {
+            Ok(n) => done += n,
+            Err(e) => return e,
+        }
+    }
+    done as i64
+}
+
+/// Copie fichier → fd sans buffer utilisateur (BusyBox `cat` utilise
+/// `sendfile` quand la sortie est un tty).
+fn sys_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64 {
+    if out_fd as usize >= MAX_FD || in_fd as usize >= MAX_FD {
+        return -9; // -EBADF
+    }
+    let _ = offset; // offset NULL : on avance le curseur du fd d'entrée
+    static mut BUF: [u8; 4096] = [0; 4096];
+    let target = count as usize;
+    let mut done = 0usize;
+    while done < target {
+        let want = core::cmp::min(4096, target - done);
+        let n = match unsafe {
+            crate::vfs::read(in_fd as usize, core::ptr::addr_of_mut!(BUF).cast::<u8>(), want)
+        } {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        match unsafe {
+            crate::vfs::write(out_fd as usize, core::ptr::addr_of!(BUF).cast::<u8>(), n)
+        } {
+            Ok(m) => done += m,
+            Err(e) => return e,
+        }
+    }
+    done as i64
+}
+
 fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
     let idx = fd as usize;
     if idx >= MAX_FD {
@@ -1981,9 +2116,14 @@ fn sys_gettid() -> i64 {
 /// Lit une chaîne NUL-terminée depuis l'espace utilisateur.
 /// `ptr` doit être validé (user_buf_ok) avant l'appel — CR-3/W4.
 unsafe fn read_user_str(ptr: u64) -> Option<[u8; 64]> {
-    if ptr == 0 || !user_buf_ok(ptr, 64) { return None; }
+    if ptr == 0 { return None; }
     let mut buf = [0u8; 64];
+    // Valider une fois par page : exiger 64 octets accessibles échoue
+    // dès qu'une chaîne argv touche la fin d'une page.
     for i in 0..63 {
+        if i == 0 || (ptr + i as u64) & 0xFFF == 0 {
+            if !user_buf_ok(ptr + i as u64, 1) { return None; }
+        }
         let byte = core::ptr::read_volatile((ptr + i as u64) as *const u8);
         if byte == 0 {
             break;
@@ -2062,8 +2202,13 @@ fn sys_newfstatat(_dirfd: i64, pathname: u64, statbuf: u64, _flags: u64) -> i64 
                     crate::vfs::FileType::ProcFile => 0x81A4,  // S_IFIFO | 0644
                     _ => 0x81A4,
                 };
-                core::ptr::write_volatile((statbuf + 16) as *mut u32, mode);
-                core::ptr::write_volatile((statbuf + 40) as *mut u64, inode.size as u64);
+                // struct stat x86_64 : dev@0 ino@8 nlink@16 mode@24
+                // uid@32 gid@36 rdev@40 size@48. Les offsets
+                // historiques (mode@16, size@40) écrasaient nlink et
+                // gid : BusyBox `ls` lisait un mode nul et abortait.
+                core::ptr::write_volatile((statbuf + 16) as *mut u64, 1);
+                core::ptr::write_volatile((statbuf + 24) as *mut u32, mode);
+                core::ptr::write_volatile((statbuf + 48) as *mut u64, inode.size as u64);
             }
             0
         }
@@ -2110,7 +2255,11 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
     // que `fork` puisse le cloner. Seulement si un processus userland
     // est enregistré (USER_TASK_ID != 0).
     unsafe {
-        let user_task = USER_TASK_ID;
+        let user_task = if task::CURRENT < task::MAX_TASKS && task::TASKS[task::CURRENT].is_user {
+            task::CURRENT
+        } else {
+            USER_TASK_ID
+        };
         if user_task != 0 {
             save_user_context(user_task, gpr_ptr);
         }
@@ -2118,12 +2267,22 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
 
     let ret: i64 = match nr {
         SYS_READ => sys_read(arg1, arg2, arg3),
+        SYS_SENDFILE => sys_sendfile(arg1, arg2, arg3, arg4),
+        SYS_WRITEV => sys_writev(arg1, arg2, arg3),
         SYS_WRITE => sys_write(arg1, arg2, arg3),
         SYS_OPEN => -38,  // -ENOSY (deprecated, use SYS_OPENAT)
         SYS_OPENAT => sys_openat(arg1 as i64, arg2, arg3, arg4),
         SYS_CLOSE => sys_close(arg1),
         SYS_BRK => sys_brk(arg1),
         SYS_GETPID => sys_getpid(),
+        // Identité minimale et appels inertes attendus par musl/BusyBox.
+        SYS_GETUID | SYS_GETEUID => 0,
+        SYS_GETPPID => 1,
+        SYS_GETGID | SYS_GETEGID => 0,
+        SYS_READLINKAT => 0,
+        SYS_PRLIMIT64 => 0,
+        SYS_RSEQ => -38,
+        SYS_TIME => crate::irq::ticks() as i64 / 100,
         SYS_GETTID => sys_gettid(),
         SYS_MMAP => sys_mmap(arg1, arg2, arg3, arg4, arg5 as i64, arg6),
         SYS_NEWFSTATAT => sys_newfstatat(arg1 as i64, arg2, arg3, arg4),
@@ -2206,7 +2365,6 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
         }
         _ => -38, // -ENOSYS
     };
-
     // Écrire la valeur de retour dans le slot RAX.
     unsafe { set_gpr(gpr_ptr, SYS_RAX, ret as u64) };
 

@@ -377,6 +377,8 @@ impl KernelTables {
 /// TLB sous QEMU TCG lors du split à chaud de grandes pages 2 Mio.
 pub fn build() -> KernelTables {
     unsafe {
+        ACTIVE_ROOT = phys(core::ptr::addr_of!(PML4));
+        KERNEL_ROOT = ACTIVE_ROOT;
         let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
         let pdpt_low = &mut *core::ptr::addr_of_mut!(PDPT_LOW);
         let pd_low = &mut *core::ptr::addr_of_mut!(PD_LOW);
@@ -485,6 +487,141 @@ pml4.set(
             identity_entries: pd_low.count_present(),
             higher_half_entries: pd_high.count_present(),
             page4k_entries: pt_scratch.count_present(),
+        }
+    }
+}
+
+/* ------------------------------------------------------------
+ * Espaces d'adressage par processus (J2.9)
+ *
+ * Chaque tâche userland a sa propre racine PML4. Les mappings noyau
+ * (higher-half) restent partagés : seule la moitié basse est copiée,
+ * table par table, pour qu'un `map_page` dans un processus ne modifie
+ * pas la table d'un autre.
+ * ------------------------------------------------------------ */
+
+/// Racine physique de l'espace d'adressage actif.
+static mut ACTIVE_ROOT: u64 = 0;
+
+/// Racine du noyau (celle construite par `build`).
+static mut KERNEL_ROOT: u64 = 0;
+
+/// Pointeur higher-half sur la racine active.
+unsafe fn active_pml4() -> *mut PageTable {
+    (ACTIVE_ROOT + HIGHER_HALF) as *mut PageTable
+}
+
+/// Racine physique active — utilisée par les syscall pour Retrouver
+/// les tables du processus courant.
+pub unsafe fn current_root() -> u64 {
+    ACTIVE_ROOT
+}
+
+/// Racine physique du noyau (espace d'adressage sans utilisateur).
+pub fn kernel_root() -> u64 {
+    unsafe { KERNEL_ROOT }
+}
+
+/// Alloue une page physique et la remplit de zéros via son alias
+/// higher-half (stable même quand la basse mémoire est remappée).
+unsafe fn zero_page() -> u64 {
+    let pa = crate::mm::phys::alloc_page().expect("espace: OOM") as u64;
+    core::ptr::write_bytes((pa + HIGHER_HALF) as *mut u8, 0, PAGE_SIZE);
+    pa
+}
+
+/// Clone récursivement une table pour `vaddr` : PDPT, PD et, pour
+/// chaque entrée 4 Kio, une copie de la PT. Les grandes pages sont
+/// laissées telles quelles (le bit HUGE pointe directement la RAM).
+unsafe fn clone_subtables(src: *const PageTable, level: usize) -> u64 {
+    let dst_pa = zero_page();
+    let src = &*src;
+    let dst = &mut *((dst_pa + HIGHER_HALF) as *mut PageTable);
+    for i in 0..ENTRIES {
+        let e = src.entry(i);
+        // level 2 = PDPT, 1 = PD, 0 = PT (feuille : on copie les
+        // descripteurs, on ne clone pas davantage).
+        if !e.is_present() || e.is_huge() || level == 0 {
+            dst.set(i, e);
+            continue;
+        }
+        let child_pa = clone_subtables((e.addr() + HIGHER_HALF) as *const PageTable, level - 1);
+        dst.set(i, Entry::new(child_pa, e.flags()));
+    }
+    dst_pa
+}
+
+/// Crée un espace d'adressage isolé en copiant la racine courante.
+///
+/// L'entrée higher-half est conservée telle quelle : le noyau, l'IDT,
+/// le TSS et les piles noyau restent visibles dans tous les processus.
+/// Toutes les autres tables sont copiées, donc les mappings utilisateur
+/// (ELF, pile, mmap) sont propres au processus.
+pub unsafe fn create_user_space() -> u64 {
+    let src = active_pml4();
+    let root_pa = zero_page();
+    let root = &mut *((root_pa + HIGHER_HALF) as *mut PageTable);
+    for i in 0..ENTRIES {
+        if i == pml4_index(HIGHER_HALF) {
+            root.set(i, (*src).entry(i));
+            continue;
+        }
+        let e = (*src).entry(i);
+        if !e.is_present() {
+            continue;
+        }
+        let child = clone_subtables((e.addr() + HIGHER_HALF) as *const PageTable, 2);
+        root.set(i, Entry::new(child, e.flags()));
+    }
+    root_pa
+}
+
+/// Active un espace : met à jour la racine utilisée par le logiciel
+/// puis charge CR3 (ce qui vide les TLB non globaux).
+pub unsafe fn switch_to(root_pa: u64) {
+    ACTIVE_ROOT = root_pa;
+    load(root_pa);
+}
+
+/// Preuve d'isolation J2.9 : deux espaces, même adresse virtuelle,
+/// deux pages physiques distinctes. Échoue si un mapping écrit dans
+/// l'un est visible depuis l'autre.
+pub fn isolation_probe() {
+    unsafe {
+        let kernel = KERNEL_ROOT;
+        let a = create_user_space();
+        let b = create_user_space();
+        let va = 0x0000_0060_0000u64;
+        let pa_a = crate::mm::phys::alloc_page().expect("J2.9 OOM A") as u64;
+        let pa_b = crate::mm::phys::alloc_page().expect("J2.9 OOM B") as u64;
+        core::ptr::write_bytes((pa_a + HIGHER_HALF) as *mut u8, 0, PAGE_SIZE);
+        core::ptr::write_bytes((pa_b + HIGHER_HALF) as *mut u8, 0, PAGE_SIZE);
+
+        let flags = PRESENT | WRITABLE | USER;
+        switch_to(a);
+        map_page(va, pa_a, flags);
+        *(va as *mut u64) = 0xAAAA_AAAA_AAAA_AAAA;
+        switch_to(b);
+        map_page(va, pa_b, flags);
+        *(va as *mut u64) = 0xBBBB_BBBB_BBBB_BBBB;
+
+        switch_to(a);
+        let seen_a = *(va as *mut u64);
+        switch_to(b);
+        let seen_b = *(va as *mut u64);
+        switch_to(kernel);
+
+        console::print(format_args!(
+            "J2.9: isolation deux espaces — A={:#x} B={:#x} phys {:#x}/{:#x}\n",
+            seen_a, seen_b, pa_a, pa_b
+        ));
+        if seen_a == 0xAAAA_AAAA_AAAA_AAAA
+            && seen_b == 0xBBBB_BBBB_BBBB_BBBB
+            && pa_a != pa_b
+        {
+            console::print(format_args!("J2.9: isolation OK\n"));
+        } else {
+            console::print(format_args!("J2.9: isolation ECHEC\n"));
         }
     }
 }
@@ -621,7 +758,7 @@ pub fn verify() {
 /// `sys_mprotect`/`sys_munmap` pour retrouver la page physique d'une
 /// adresse virtuelle utilisateur.
 pub unsafe fn translate(vaddr: u64) -> Option<u64> {
-    let pml4 = &*core::ptr::addr_of!(PML4);
+    let pml4 = &*active_pml4();
     let e = pml4.entry(pml4_index(vaddr));
     if !e.is_present() {
         return None;
@@ -656,7 +793,7 @@ pub unsafe fn translate(vaddr: u64) -> Option<u64> {
 /// Vérifie qu'une adresse est mappée et accessible depuis ring 3.
 /// Les permissions U/S sont cumulatives : chaque niveau doit l'autoriser.
 pub unsafe fn user_accessible(vaddr: u64, write: bool) -> bool {
-    let pml4 = &*core::ptr::addr_of!(PML4);
+    let pml4 = &*active_pml4();
     let e1 = pml4.entry(pml4_index(vaddr));
     if !e1.is_present() || !e1.is_user() || (write && !e1.is_writable()) { return false; }
     let pdpt = &*((e1.addr() + HIGHER_HALF) as *const PageTable);
@@ -682,7 +819,7 @@ pub unsafe fn user_accessible(vaddr: u64, write: bool) -> bool {
 ///
 /// Ne pas appeler depuis les IRQ. PSL = 0 requis (`invlpg`).
 pub unsafe fn unmap_page(vaddr: u64) {
-    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    let pml4 = &mut *active_pml4();
 
     let pml4e = pml4.entry(pml4_index(vaddr));
     if !pml4e.is_present() {
@@ -724,7 +861,7 @@ pub unsafe fn unmap_page(vaddr: u64) {
 /// Ne pas appeler depuis les IRQ (AI-WORKFLOW §6). PSL = 0 requis
 /// (instruction `invlpg` privilégiée).
 pub unsafe fn map_page(vaddr: u64, paddr: u64, flags: u64) {
-    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    let pml4 = &mut *active_pml4();
 
     // --- PML4 → PDPT ---
     let pml4e = pml4.entry(pml4_index(vaddr));

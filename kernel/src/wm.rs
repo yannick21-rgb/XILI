@@ -246,9 +246,66 @@ pub unsafe fn set_focus(id: i32) {
     WM_FOCUSED = id;
 }
 
-/// Classe l'identifiant de la fenêtre active, ou -1 si aucune.
+/// Class l'identifiant de la fenêtre active, ou -1 si aucune.
 pub unsafe fn focused_id() -> i32 {
     WM_FOCUSED
+}
+
+/// Remplit une région de la surface d'une fenêtre avec `color`.
+/// Les coordonnées sont relatives à la fenêtre. Retourne faux si la
+/// fenêtre n'existe pas ou si la région dépasse sa surface.
+pub unsafe fn draw_fill(id: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool {
+    let mut idx = None;
+    let mut i = 0;
+    while i < WM_COUNT {
+        if let Some(ref win) = WM_WINDOWS[i] {
+            if win.id == id as u32 {
+                idx = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let idx = match idx {
+        Some(v) => v,
+        None => {
+            console::print(format_args!("wm: draw_fill id={} inconnue\n", id));
+            return false;
+        }
+    };
+
+    {
+        let win = match WM_WINDOWS[idx] {
+            Some(ref mut win) => win,
+            None => return false,
+        };
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > win.w || y + h > win.h {
+            console::print(format_args!(
+                "wm: draw_fill id={} region invalide ({} {} {}x{})\n",
+                id, x, y, w, h
+            ));
+            return false;
+        }
+        let surface = win.surface;
+        if surface.is_null() {
+            return false;
+        }
+        let stride = win.w as usize;
+        for row in y as usize..(y + h) as usize {
+            let dst = surface.add(row * stride + x as usize);
+            for col in 0..w as usize {
+                core::ptr::write_volatile(dst.add(col), color);
+            }
+        }
+        win.dirty = true;
+    }
+
+    console::print(format_args!(
+        "wm: DRAW_FILL id={} x={} y={} {}x{} color=0x{:08x}\n",
+        id, x, y, w, h, color
+    ));
+    paint();
+    true
 }
 
 // ---------------- Rendu ----------------

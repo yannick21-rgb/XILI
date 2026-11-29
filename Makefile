@@ -32,7 +32,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-net test-storage test-ahci test-busybox clean
+.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-wm test-net test-storage test-ahci test-busybox clean
 
 all: iso
 
@@ -244,6 +244,10 @@ test-uefi: iso-uefi esp
 # et fait echouer le test.
 test-j7-cursor: iso-uefi
 	@python3 tools/test-j7-cursor.py $(CURDIR)
+
+# J7.4 : protocole /dev/wm — fenêtre + DRAW_FILL + POLL + QUIT depuis le userland.
+test-wm:
+	@python3 tools/test-wm.py
 
 # J7-B4 : BusyBox statique. La branche smoke est compilée par feature dans
 # main.rs, sans remplacer le fichier source du noyau.

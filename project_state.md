@@ -53,7 +53,7 @@ environnement Unix complet.
 | Userland Linux | Partiel : BusyBox `cat` sur ext2 + `sh -c` validés | `ls` abort, Alpine complète, sh interactif |
 | Réseau | Détection et pilotes/protocoles partiels | test-net ne couvre que la détection; pas de réseau utilisateur complet/TLS |
 | Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent; lecture DMA AHCI (SATA port 0) validée sous QEMU (`make test-ahci`, J6.5) | Permissions, erreurs disque, écriture AHCI, NVMe, matériel réel |
-| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2 validés | pas de compositeur, fenêtres, Wayland, DRM/KMS ni GPU accéléré |
+| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2 validés ; mini-compositeur `/dev/wm` validé en J7.4 | vsync, animations, redimensionnement, Wayland, DRM/KMS ni GPU accéléré |
 | Compatibilité Windows | expérimental/inachevé | chargeur PE ≠ Wine; pas de Win32 fonctionnel |
 | Matériel réel | non validé | USB, ACPI complet, audio, Wi-Fi, pilotes et installation |
 

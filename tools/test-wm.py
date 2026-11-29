@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
-# test-wm.py -- J7.4+ window manager test
-import os
+# -*- coding: utf-8 -*-
+"""test-wm.py — porte d'acceptation J7.4 : protocole /dev/wm bout en bout.
+
+Le noyau est recompilé avec XILI_USERLAND=wm_demo : le programme userland
+assemblé (tools/wm_demo.s) ouvre /dev/wm, crée une fenêtre, lit son id,
+remplit la surface, interroge POLL puis quitte. La preuve est double :
+chains de flux émises par le noyau (commandes reçues) ET marqueur écrit
+par le userland après avoir parcouru tout le protocole.
+
+Usage : python3 tools/test-wm.py
+"""
 import fcntl
+import os
 import select
 import shutil
 import subprocess
@@ -9,24 +19,25 @@ import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ISO = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "xili.iso")
+TOOLS = os.path.join(REPO, "tools")
+ISO = os.path.join(REPO, "xili-uefi.iso")
+OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 SERIAL = "/tmp/xili-wm-serial.log"
+KERNEL = os.path.join(REPO, "target", "x86_64-unknown-linux-gnu", "release", "kernel")
+PROBE_SRC = os.path.join(TOOLS, "wm_demo.elf")
+PROBE_NAME = "wm_demo"  # nom exact demandé par run_initrd_elf()
+INITRD = "/tmp/xili-wm-initrd.cpio"
 
-PROBE_DIR = os.path.join(REPO, "tools")
-PROBE_NAME = "wm_demo"
-PROBE_SRC = os.path.join(PROBE_DIR, PROBE_NAME + ".elf")
-
+# Marqueurs ASCII uniquement (la série peut tronquer les octets UTF-8).
 EXPECTED = [
-    b"XILI - noyau x86-64 (Rust)",
-    b"J7.4: PS/2 init done",
-    b"wm: fenetre",
     b"wm: /dev/wm write op=0x01",
+    b"wm: DRAW_FILL id=1",
     b"wm: /dev/wm write op=0x02",
     b"wm: /dev/wm write op=0x04",
     b"wm: /dev/wm write op=0x05",
+    b"wm_demo: OK",
 ]
-
-FAIL = 0
 
 
 def log(msg):
@@ -38,108 +49,113 @@ def panic(msg):
     sys.exit(1)
 
 
-def qemu_nonblocking_read(fileno, timeout=0.5):
+def read_nonblocking(fileno, timeout=0.3):
     r, _, _ = select.select([fileno], [], [], timeout)
-    if r:
-        fl = fcntl.fcntl(fileno, fcntl.F_GETFL)
-        fcntl.fcntl(fileno, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-        try:
-            return os.read(fileno, 65536)
-        finally:
-            fcntl.fcntl(fileno, fcntl.F_SETFL, fl)
-    return b""
+    if not r:
+        return b""
+    fl = fcntl.fcntl(fileno, fcntl.F_GETFL)
+    fcntl.fcntl(fileno, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    try:
+        return os.read(fileno, 65536)
+    except BlockingIOError:
+        return b""
+    finally:
+        fcntl.fcntl(fileno, fcntl.F_SETFL, fl)
 
 
-def wait_for_marker(qemu, marker, timeout, log_prefix):
-    buf = b""
-    start = time.time()
-    while time.time() - start < timeout:
-        if qemu.poll() is not None:
-            return False, buf
-        chunk = qemu_nonblocking_read(qemu.stdout.fileno())
-        if chunk:
-            buf += chunk
-            if marker in buf:
-                return True, buf
-        else:
-            time.sleep(0.05)
-    return False, buf
+def build():
+    """Assemble le probe, construit l'initrd, recompile noyau + ISO."""
+    subprocess.run(["nasm", "-f", "elf64", "-o",
+                    os.path.join(TOOLS, "wm_demo.o"),
+                    os.path.join(TOOLS, "wm_demo.s")], check=True)
+    subprocess.run(["ld", "-o", PROBE_SRC,
+                    os.path.join(TOOLS, "wm_demo.o")], check=True)
+    shutil.copy(PROBE_SRC, os.path.join(TOOLS, PROBE_NAME))
 
+    if os.path.exists(INITRD):
+        os.unlink(INITRD)
+    subprocess.run([
+        sys.executable, os.path.join(TOOLS, "mk-initrd.py"), INITRD,
+        KERNEL,
+        os.path.join(TOOLS, PROBE_NAME),
+        os.path.join(TOOLS, "hello.elf"),
+        os.path.join(TOOLS, "shell.elf"),
+    ], check=True)
 
-def build_initrd_and_iso():
-    initrd = "/tmp/xili-wm-initrd.cpio"
-    if os.path.exists(initrd):
-        os.unlink(initrd)
-    if os.path.exists(PROBE_SRC):
-        shutil.copy(PROBE_SRC, os.path.join(PROBE_DIR, PROBE_NAME))
-    cmd = [
-        sys.executable,
-        os.path.join(PROBE_DIR, "mk-initrd.py"),
-        initrd, PROBE_NAME,
-    ]
-    subprocess.run(cmd, check=True, capture_output=True)
-    return initrd
+    env = dict(os.environ)
+    env["XILI_INITRD"] = INITRD
+    env["XILI_USERLAND"] = PROBE_NAME
+    for target in ("build", "iso-uefi"):
+        res = subprocess.run(["make", target], cwd=REPO, env=env,
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            panic("ERREUR make %s: %s\n%s" % (target, res.stderr, res.stdout))
+    shutil.copy(OVMF_VARS, os.path.join(REPO, "ovmf-vars.fd"))
 
 
 def main():
-    global FAIL
-    log("=== test-wm.py -- J7.4+ window manager ===")
-
-    log("1. Construction de l'initrd avec wm_demo.elf ...")
+    log("=== test-wm (J7.4) ===")
     try:
-        initrd = build_initrd_and_iso()
-        log("   initrd OK: " + initrd)
-    except Exception as e:
-        panic("Echec de la construction de l'initrd: " + str(e))
+        build()
+    except (subprocess.CalledProcessError, OSError) as e:
+        panic("ERREUR de compilation: %s" % e)
+    log("noyau + ISO construits avec XILI_USERLAND=wm_demo")
 
-    log("2. Lancement de QEMU ...")
-    qemu_cmd = [
-        "qemu-system-x86_64",
-        "-machine", "pc",
-        "-m", "256",
-        "-net", "none",
-        "-drive", "file=" + ISO + ",format=raw,if=ide",
-        "-drive", "file=" + initrd + ",format=raw,if=floppy",
-        "-serial", "file:" + SERIAL,
-        "-nographic",
-        "-monitor", "none",
-        "-no-reboot",
-    ]
+    if os.path.exists(SERIAL):
+        os.unlink(SERIAL)
+    qemu = subprocess.Popen([
+        "qemu-system-x86_64", "-machine", "q35",
+        "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=" + OVMF_CODE,
+        "-drive", "if=pflash,format=raw,unit=1,file=" +
+        os.path.join(REPO, "ovmf-vars.fd"),
+        "-cdrom", ISO, "-m", "512M", "-display", "none",
+        "-serial", "file:" + SERIAL, "-monitor", "none", "-no-reboot",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+
+    log_data = b""
     try:
-        qemu = subprocess.Popen(
-            qemu_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            preexec_fn=os.setsid,
-        )
-    except FileNotFoundError:
-        panic("QEMU introuvable. Installez qemu-system-x86_64.")
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            try:
+                with open(SERIAL, "rb") as f:
+                    log_data = f.read()
+            except OSError:
+                pass
+            if b"wm_demo: OK" in log_data:
+                break
+            if qemu.poll() is not None:
+                break
+            time.sleep(0.1)
+    finally:
+        if qemu.poll() is None:
+            qemu.terminate()
+            try:
+                qemu.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                qemu.kill()
 
-    log("3. Lecture de la sortie serie ...")
+    log("=== VERIFICATION ===")
     all_ok = True
     for marker in EXPECTED:
-        ok, buf = wait_for_marker(qemu, marker, 30, marker)
-        if ok:
-            log("   [OK] '" + marker.decode(errors="replace") + "' trouve")
+        if marker in log_data:
+            log("  OK  " + marker.decode(errors="replace"))
         else:
-            log("   [FAIL] '" + marker.decode(errors="replace") + "' absent")
-            log("     (buffer: " + str(buf[-2000:]) + ")")
+            log("  MANQUANT  " + marker.decode(errors="replace"))
             all_ok = False
 
-    if qemu.poll() is not None:
-        log("   QEMU termine avec code " + str(qemu.returncode))
-        all_ok = False
-    else:
-        log("   QEMU still running (expected)")
+    if not all_ok:
+        useful = [l for l in log_data.splitlines()
+                  if l.strip() and set(l.strip()) != {ord("T")}]
+        log("=== SERIE (fin) ===")
+        for line in useful[-25:]:
+            log(line[:200].decode(errors="replace"))
 
-    log("=== RESULTAT ===")
     if all_ok:
-        log("TEST Wm: P A S S E")
-        sys.exit(0)
-    else:
-        log("TEST Wm: E C H E C")
-        sys.exit(1)
+        log("\nTEST OK — J7.4 /dev/wm (fenetre + DRAW_FILL + POLL + QUIT)")
+        return 0
+    log("\nTEST ECHEC — J7.4 /dev/wm")
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

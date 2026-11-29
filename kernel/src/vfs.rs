@@ -68,6 +68,14 @@ pub struct FileDesc {
 const MAX_FILES: usize = 64;
 const MAX_PROC_OPS: usize = 8;
 
+/// Réponse du window manager (/dev/wm) : la commande 0x01 dépose l'id de
+/// fenêtre ici, la lecture suivante sur le même fd la récupère. `pos` du
+/// FileDesc est partagé entre lecture et écriture, donc on garde un offset
+/// de lecture distinct. Prototype mono-client (un seul /dev/wm ouvert).
+static mut WM_RESPONSE: [u8; 16] = [0; 16];
+static mut WM_RESPONSE_LEN: usize = 0;
+static mut WM_RESPONSE_OFF: usize = 0;
+
 // NOTE (J3 hardening) : les tables VFS (`static mut`) restent en
 // `static mut`, et non en `UnsafeCell`. Le noyau est volontairement
 // single-thread (scheduler sur timer IRQ + hlt, aucune exécution
@@ -150,8 +158,14 @@ pub unsafe fn lookup(name: &[u8]) -> Option<Inode> {
     }
 
     // 2. /dev : inodes devices directs (pas de table CharDev/FileOps).
-    // Le chemin peut être "dev/null" (absolu) ou "null" (relatif).
-    let dev_name: &[u8] = if path.starts_with(b"dev/") { &path[4..] } else { path };
+    // Le chemin peut etre "dev/null", "/dev/null" (absolu) ou "null".
+    let dev_name: &[u8] = if let Some(rest) = path.strip_prefix(b"/dev/") {
+        rest
+    } else if let Some(rest) = path.strip_prefix(b"dev/") {
+        rest
+    } else {
+        path
+    };
     match dev_name {
         b"null" => {
             return Some(Inode {
@@ -996,7 +1010,7 @@ fn char_dev_read(
         9 => dev_random_read(buf, count, pos, _fd),
         10 => dev_pty_read(buf, count, pos, _fd),
         11 => char_dev_input_read(inode, buf as *mut crate::input::EvdevEvent, count, pos, _fd),
-        100 => 0, // /dev/wm : write-only (commandes fenêtre)
+        100 => char_wm_read(inode, buf, count, pos, _fd),
         _ => 0,
     }
 }
@@ -1525,18 +1539,35 @@ pub unsafe fn getdents64(fd: usize, buf: *mut u8, count: usize) -> Result<usize,
     Ok(written)
 }
 
-/// Lecture du périphérique window manager (/dev/wm) — write-only.
+/// Lecture de la réponse du window manager (/dev/wm). Protocole mono-client.
 fn char_wm_read(
     _inode: &Inode,
-    _buf: *mut u8,
-    _count: usize,
+    buf: *mut u8,
+    count: usize,
     _pos: usize,
     _fd: *const FileDesc,
 ) -> usize {
-    0
+    unsafe {
+        let off = WM_RESPONSE_OFF;
+        let len = WM_RESPONSE_LEN;
+        if off >= len {
+            return 0;
+        }
+        let n = core::cmp::min(count, len - off);
+        core::ptr::copy_nonoverlapping(WM_RESPONSE.as_ptr().add(off), buf, n);
+        WM_RESPONSE_OFF = off + n;
+        n
+    }
 }
 
-/// Écriture de commande sur le périphérique window manager (/dev/wm).
+/// Exécute une commande du window manager écrite sur /dev/wm.
+///
+/// Protocole (décrit par tools/wm_demo.s) :
+///   0x01 CREATE_WINDOW title(32) x y w h color  -> id sur 4 octets (lecture)
+///   0x02 DRAW_FILL     id x y w h color
+///   0x03 FOCUS         id
+///   0x04 POLL                                   -> événements en attente (1 octet)
+///   0x05 QUIT
 fn char_wm_write(
     _inode: &Inode,
     buf: *const u8,
@@ -1544,12 +1575,70 @@ fn char_wm_write(
     _pos: usize,
     _fd: *const FileDesc,
 ) -> usize {
-    // /dev/wm est write-only. Le protocole est défini par tools/wm_demo.s :
-    //   0x01: CREATE_WINDOW title(32) x y w h color -> id
-    //   0x02: DRAW_FILL id x y w h color
-    //   0x03: FOCUS id
-    //   0x04: POLL
-    //   0x05: QUIT
-    crate::console::print(format_args!("wm: /dev/wm write op=0x{:02x} (pas encore impl)\n", unsafe { *buf }));
+    unsafe {
+        if count == 0 {
+            return 0;
+        }
+        let op = *buf;
+        // Trace de flux : chaque commande atteignant le noyau est visible.
+        crate::console::print(format_args!("wm: /dev/wm write op=0x{:02x}\n", op));
+
+        // Dépose une réponse de `len` octets pour la lecture suivante.
+        let mut respond = |bytes: &[u8]| {
+            let n = core::cmp::min(bytes.len(), WM_RESPONSE.len());
+            WM_RESPONSE[..n].copy_from_slice(&bytes[..n]);
+            WM_RESPONSE_LEN = n;
+            WM_RESPONSE_OFF = 0;
+        };
+
+        match op {
+            0x01 => {
+                // 1 op + 32 titre + 4*8 coordonnées + 4 couleur = 69 octets.
+                if count < 69 {
+                    return 0;
+                }
+                let title = core::slice::from_raw_parts(buf.add(1), 32);
+                let x = core::ptr::read_unaligned(buf.add(33) as *const u64) as i32;
+                let y = core::ptr::read_unaligned(buf.add(41) as *const u64) as i32;
+                let w = core::ptr::read_unaligned(buf.add(49) as *const u64) as i32;
+                let h = core::ptr::read_unaligned(buf.add(57) as *const u64) as i32;
+                let color = core::ptr::read_unaligned(buf.add(65) as *const u32);
+                let id = crate::wm::create_window(title, x, y, w, h, color);
+                respond(&(id as u32).to_le_bytes());
+                crate::wm::paint();
+            }
+            0x02 => {
+                // 1 op + 8 id + 4*8 coordonnées + 4 couleur = 45 octets.
+                if count < 45 {
+                    return 0;
+                }
+                let id = core::ptr::read_unaligned(buf.add(1) as *const u64) as i32;
+                let x = core::ptr::read_unaligned(buf.add(9) as *const u64) as i32;
+                let y = core::ptr::read_unaligned(buf.add(17) as *const u64) as i32;
+                let w = core::ptr::read_unaligned(buf.add(25) as *const u64) as i32;
+                let h = core::ptr::read_unaligned(buf.add(33) as *const u64) as i32;
+                let color = core::ptr::read_unaligned(buf.add(41) as *const u32);
+                crate::wm::draw_fill(id, x, y, w, h, color);
+            }
+            0x03 => {
+                if count < 9 {
+                    return 0;
+                }
+                let id = core::ptr::read_unaligned(buf.add(1) as *const u64) as i32;
+                crate::wm::focus_window(id);
+                crate::wm::paint();
+            }
+            0x04 => {
+                let pending = crate::input::evdev::evdev_pending().min(255) as u8;
+                respond(&[pending]);
+            }
+            0x05 => {
+                crate::console::print(format_args!("wm: /dev/wm QUIT\n"));
+            }
+            _ => {
+                crate::console::print(format_args!("wm: /dev/wm commande inconnue 0x{:02x}\n", op));
+            }
+        }
+    }
     count
 }

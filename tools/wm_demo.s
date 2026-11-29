@@ -16,10 +16,12 @@
 global _start
 section .text
 _start:
-    ; ---- Ouvrir /dev/wm avec O_WRONLY (flags=1) ----
-    mov rax, 2                 ; SYS_open
-    mov rdi, path              ; pointeur sur la chaîne "/dev/wm"
-    mov rsi, 1                 ; O_WRONLY
+    ; ---- Ouvrir /dev/wm via SYS_openat (SYS_open est ENOSYS ici) ----
+    mov rax, 257               ; SYS_openat
+    mov rdi, -100              ; AT_FDCWD
+    mov rsi, path              ; pointeur sur la chaîne "/dev/wm"
+    mov rdx, 1                 ; O_WRONLY
+    xor r10, r10               ; mode
     syscall
     cmp rax, 0
     jl exit_error              ; erreur d'ouverture
@@ -29,10 +31,10 @@ _start:
     ; Commande : 0x01, title(32), x, y, w, h, color
     mov byte [cmd_buf], 0x01   ; op CREATE_WINDOW
 
-    ; TITLE : "XILI WM" + padding NUL (32 bytes)
-    mov rax, cmd_buf
-    add rax, 1
-    mov rbx, title
+    ; TITLE : "XILI WM" + padding NUL (32 bytes). rep movsb utilise RDI/RSI.
+    mov rdi, cmd_buf
+    add rdi, 1
+    mov rsi, title
     mov rcx, 32
     cld
     rep movsb
@@ -70,15 +72,15 @@ _start:
     mov byte [cmd_buf], 0x02
     mov rax, [resp_buf]
     mov rbx, rax               ; rbx = window id
-    mov rax, 50
-    mov [cmd_buf + 1], rax
-    mov rax, 10
+    mov [cmd_buf + 1], rbx     ; id de la fenêtre cible
+    ; Remplir l'interieur de la fenetre 20x20 (coordonnees relatives).
+    mov rax, 2
     mov [cmd_buf + 9], rax
-    mov rax, 10
+    mov rax, 2
     mov [cmd_buf + 17], rax
-    mov rax, 100
+    mov rax, 16
     mov [cmd_buf + 25], rax
-    mov rax, 100
+    mov rax, 16
     mov [cmd_buf + 33], rax
     mov rax, 0x00FF0000        ; green
     mov [cmd_buf + 41], eax
@@ -109,6 +111,13 @@ _start:
     mov rdi, r12
     syscall
 
+    ; ---- Trace : preuve que le userland a parcouru tout le protocole ----
+    mov rax, 1                 ; SYS_write
+    mov rdi, 1                 ; stdout (/dev/tty -> serie)
+    mov rsi, msg_ok
+    mov rdx, 12
+    syscall
+
     ; ---- Exit OK ----
     mov rax, 60                ; SYS_exit
     xor rdi, rdi
@@ -122,6 +131,7 @@ exit_error:
 section .rodata
 path: db "/dev/wm", 0
 title: db "XILI WM", 0
+msg_ok: db "wm_demo: OK", 10
 
 section .bss
 cmd_buf: resb 128

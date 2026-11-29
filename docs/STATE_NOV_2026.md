@@ -17,7 +17,7 @@
 | J4 Userland | 🔄 | busybox smoke validé (test-busybox), glibc/Android pas encore |
 | J5 Réseau | ✅ partiel | virtio-net détecté, serveur TCP, pas de stack utilisateur |
 | J6 Stockage | ✅ | IDE + ext2 root mount, lookup/reads/getdents64, écriture persistante, lecture DMA AHCI port 0 (`make test-ahci`, `J6.5`) |
-|| J7 Graphique + entrée | 🔄 J7.2/J7.3 **faits & vérifiés** | `make test` (PS/2 OK) + `python3 tools/test-j7d.py` **TEST J7.3 OK** : lecture évdev `/dev/input/event11/12` depuis userland. J7.4+ (compositeur/windows) en cours |
+|| J7 Graphique + entrée | 🔄 J7.2/J7.3/J7.4 **faits & vérifiés** | `make test` (PS/2 OK) + `python3 tools/test-j7d.py` **TEST J7.3 OK** (évdev depuis userland) + `make test-wm` **TEST OK — J7.4** (fenêtre + draw_fill + POLL + QUIT via /dev/wm). J7.5+ (vsync, animations, Wayland) en cours |
 | J8 Wine/Windows | ⬜ | pas commencé (mmap + futex + Wine à faire) |
 | J9 32 bits/WoW64 | ⬜ | pas commencé |
 | J10 Matériel réel | ⬜ | pas commencé |
@@ -33,6 +33,13 @@
     imprime `probe_j7d: OK`, `keyboard: N`, `mouse: M` (exit code 0).
 
 - **J6.5 (AHCI) validé** : `make test-ahci` → `TEST OK — J6.5 AHCI lecture DMA (SATA port 0)`, secteur 0 relu exactement (`XILI-AHCI-OK`). FIS H2D corrigée, buffers DMA sous 1 Gio, attente `FR` avant `ST`.
+
+- **J7.4 (mini-compositeur) validé** : `make test-wm` → `TEST OK — J7.4 /dev/wm (fenetre + DRAW_FILL + POLL + QUIT)`.
+  - `/dev/wm` (minor 100) implémente CREATE_WINDOW / DRAW_FILL / FOCUS / POLL / QUIT ; l'id de fenêtre est renvoyé au userland sur 4 octets.
+  - `tools/wm_demo.s` (NASM) ouvre le nœud via `openat`, crée une fenêtre 20×20, remplit sa surface, interroge POLL, quitte, et imprime `wm_demo: OK`.
+  - `vfs::lookup()` accepte désormais les chemins absolus `/dev/...` (avant : seulement `dev/...`) ; `SYS_open` restant ENOSYS, le demo utilise `openat(257)`.
+  - Gate lancée en UEFI/OVMF : le boot BIOS n'expose pas de framebuffer graphique (mode texte), ce qui faisait rejeter les fenêtres par `fb::width()=0`.
+  - Reste : vsync, triple buffering, animations, redimensionnement, routage souris/clavier vers la fenêtre focalisée.
 
 ## Ce manque quand même (pour un OS utilisable)
 
@@ -57,7 +64,7 @@
 
 - `make test` — passe (bien sûr, le critère le plus important).
 - `cargo check -p kernel` — compile vite.
-- `make test-storage` / `make test-net` / `make test-busybox` / `make test-ahci` / `make test-alpine` — sous-tests par domaine.
+- `make test-storage` / `make test-net` / `make test-busybox` / `make test-ahci` / `make test-alpine` / `make test-wm` — sous-tests par domaine.
 - `make test-j7-cursor` — preuve du curseur (screendump + QMP).
 
 ## Remarques

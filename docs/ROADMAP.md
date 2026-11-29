@@ -391,7 +391,16 @@ J1: noyau charge, mode long actif, console OK.
    un programme utilisateur (openat/read/close), prouvé par
    `python3 tools/test-j7d.py` -> `TEST J7.3 OK`. Race timer #GP corrigée
    (cli/sti autour de create_task + register_user_task / sys_fork).
-   Reste : filtrage/touchpad, compositeur, Wayland, Mesa.
+   Reste : filtrage/touchpad, Wayland, Mesa.
+   **Mini-compositeur / protocole /dev/wm — fait** (J7.4, 2026-11-29) :
+   `wm::create_window`, `draw_fill`, `focus_window`, `paint` et le nœud
+   `/dev/wm` (minor 100) sont implémentés dans `vfs.rs`. Le programme
+   userland `tools/wm_demo.s` crée une fenêtre, lit son id, remplit la
+   surface, interroge POLL puis quitte.
+   **Preuve** : `make test-wm` → `TEST OK — J7.4 /dev/wm (fenetre +
+   DRAW_FILL + POLL + QUIT)` (boot UEFI/OVMF, framebuffer GOP actif).
+   Reste : vsync, triple buffering, animations, redimensionnement,
+   routage des événements souris/clavier, Wayland.
 3. Compositeur maison (animations côté serveur, vsync, triple buffering).
 4. Wayland (protocole) + toolkit (GTK/Qt ou maison).
 5. Mesa : `llvmpipe` d'abord, puis pilote GPU Intel/AMD.

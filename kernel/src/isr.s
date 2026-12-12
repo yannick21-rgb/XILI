@@ -209,6 +209,16 @@ syscall_stack:
 .global syscall_stack_top
 syscall_stack_top:
 
+/* Sauvegarde du r15 utilisateur : le stub utilise r15 comme temporaire
+ * pour l'RSP utilisateur, mais r15 est callee-saved et doit etre
+ * preserve a travers les syscalls. Sans ceci, le userland corrompt ses
+ * registres preserves (crashes 'stack smashing', sauts folles). */
+.section .bss
+.align 8
+.global syscall_user_r15
+syscall_user_r15:
+    .quad 0
+
 /* Drapeaux pour J3.2 — syscall_entry lit SYSCALL_TEST_DONE
  * pour décider entre sysret (anneau 3) et iretq (anneau 0). */
 .align 8
@@ -227,6 +237,8 @@ EXIT_REQUESTED:
 
 .global syscall_entry
 syscall_entry:
+    # Sauver le r15 utilisateur avant de l'ecraser avec l'RSP utilisateur.
+    movq %r15, syscall_user_r15(%rip)
     # Sauvegarder user RSP avant de changer de pile.
     movq %rsp, %r15                # r15 = user RSP (temporaire)
     leaq syscall_stack_top(%rip), %rsp  # switch vers pile noyau
@@ -306,6 +318,7 @@ ring0_return:
 sysret_return:
     # Retour normal en anneau 3 via sysret (avec REX.W pour 64-bit).
     movq %r15, %rsp                  # restore user stack
+    movq syscall_user_r15(%rip), %r15 # restore le r15 utilisateur (callee-saved)
     sysretq
 
 /* ============================================================

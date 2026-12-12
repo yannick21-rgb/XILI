@@ -322,6 +322,13 @@ pub extern "C" fn handle_exception(frame: *const ExceptionFrame) -> ! {
             console::print(format_args!("  [{:#018x}] {:#018x}\n", addr, v));
             i += 1;
         }
+        // GPR utilisateur sauvegardes par isr_common a frame-120.
+        let names = ["rax","rbx","rcx","rdx","rsi","rdi","rbp","r8","r9","r10","r11","r12","r13","r14","r15"];
+        let gprs_base = unsafe { (f as *const ExceptionFrame as *const u64).sub(15) };
+        for k in 0..15 {
+            let v = unsafe { core::ptr::read_unaligned(gprs_base.add(k)) };
+            console::print(format_args!("  {} = {:#018x}\n", names[k], v));
+        }
     }
 
     console::print(format_args!("--- blocage ---\n"));

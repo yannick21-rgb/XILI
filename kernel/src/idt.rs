@@ -38,6 +38,13 @@ pub struct ExceptionFrame {
     pub rflags: u64,
 }
 
+/* Dernier RSP utilisateur, mis a jour par le stub sysret (cf. isr.s).
+ * Le cadre d'exception ne contient pas le RSP user : on le lit ici pour
+ * les diagnostics de plantage. */
+extern "C" {
+    static current_user_rsp: u64;
+}
+
 /// Nombre d'entrées de l'IDT.
 const IDT_LEN: usize = 256;
 
@@ -299,6 +306,22 @@ pub extern "C" fn handle_exception(frame: *const ExceptionFrame) -> ! {
     // #DF : code d'erreur toujours 0, pile IST1.
     if f.vector == 8 {
         console::print(format_args!("         (double fault — pile IST1)\n"));
+    }
+
+    // Diagnostic pile utilisateur (les stubs sysret gardent le dernier RSP).
+    if f.cs & 3 != 0 {
+        let usr = unsafe { current_user_rsp };
+        console::print(format_args!("user_rsp : {:#018x}\n", usr));
+        // 32 qwords sous le RSP (locals/appel du frame courant) puis
+        // 48 qwords au-dessus (retours de frame).
+        let start = usr.wrapping_sub(32 * 8);
+        let mut i = 0i64;
+        while i < 80 {
+            let addr = start.wrapping_add(i as u64 * 8);
+            let v = unsafe { core::ptr::read_unaligned(addr as *const u64) };
+            console::print(format_args!("  [{:#018x}] {:#018x}\n", addr, v));
+            i += 1;
+        }
     }
 
     console::print(format_args!("--- blocage ---\n"));

@@ -219,6 +219,13 @@ syscall_stack_top:
 syscall_user_r15:
     .quad 0
 
+/* Dernier RSP utilisateur (mis a jour a chaque retour sysret), pour les
+ * diagnostics : le handler d'exception n'a pas le RSP user dans son
+ * cadre. */
+.global current_user_rsp
+current_user_rsp:
+    .quad 0
+
 /* Drapeaux pour J3.2 — syscall_entry lit SYSCALL_TEST_DONE
  * pour décider entre sysret (anneau 3) et iretq (anneau 0). */
 .align 8
@@ -318,6 +325,7 @@ ring0_return:
 sysret_return:
     # Retour normal en anneau 3 via sysret (avec REX.W pour 64-bit).
     movq %r15, %rsp                  # restore user stack
+    movq %r15, current_user_rsp(%rip) # memoire du rsp user pour les diagnostics
     movq syscall_user_r15(%rip), %r15 # restore le r15 utilisateur (callee-saved)
     sysretq
 

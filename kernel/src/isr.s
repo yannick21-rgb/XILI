@@ -16,9 +16,15 @@
 
 # --- Point commun ---
 isr_common:
-    # Sauvegarde des GPR utilisateur (15 qwords) avant le cadre.
-    # Le cadre (vector/error/rip/cs/rflags) est au-dessus : rdi =
-    # rsp + 120. Le handler lit les GPR a frame-120 (rax..r15).
+    # Sauvegarde du base FS user (MSR IA32_FS) puis des GPR (15 qwords).
+    # Le cadre est au-dessus : rdi = rsp + 128 (16 qwords pushes).
+    # Le handler lit le FS base a frame-8 et les GPR a frame-128.
+    mov $0xC0000100, %ecx
+    rdmsr
+    shl $32, %edx
+    mov %eax, %eax
+    or %rdx, %rax
+    pushq %rax                     # base FS user
     pushq %r15
     pushq %r14
     pushq %r13
@@ -34,7 +40,7 @@ isr_common:
     pushq %rcx
     pushq %rbx
     pushq %rax
-    lea 120(%rsp), %rdi           # rdi = &ExceptionFrame
+    lea 128(%rsp), %rdi           # rdi = &ExceptionFrame
     call handle_exception
 
 1:  hlt

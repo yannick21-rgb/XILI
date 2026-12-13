@@ -323,8 +323,17 @@ pub extern "C" fn handle_exception(frame: *const ExceptionFrame) -> ! {
             i += 1;
         }
         // GPR utilisateur sauvegardes par isr_common a frame-120.
+        let frame_ptr = f as *const ExceptionFrame as *const u64;
+        let fs_base = unsafe { core::ptr::read_unaligned(frame_ptr.sub(1)) };
+        console::print(format_args!("  fs_base = {:#018x}\n", fs_base));
+        let mut t = 0u64;
+        while t < 0x40 {
+            let v = unsafe { core::ptr::read_unaligned((fs_base + t) as *const u64) };
+            console::print(format_args!("  fs:{:#06x} = {:#018x}\n", t, v));
+            t += 8;
+        }
         let names = ["rax","rbx","rcx","rdx","rsi","rdi","rbp","r8","r9","r10","r11","r12","r13","r14","r15"];
-        let gprs_base = unsafe { (f as *const ExceptionFrame as *const u64).sub(15) };
+        let gprs_base = unsafe { frame_ptr.sub(16) };
         for k in 0..15 {
             let v = unsafe { core::ptr::read_unaligned(gprs_base.add(k)) };
             console::print(format_args!("  {} = {:#018x}\n", names[k], v));

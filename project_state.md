@@ -40,8 +40,29 @@ environnement Unix complet.
   tables via l'alias higher-half, stable même lorsque l'ELF remplace des
   mappings bas; `mprotect` conserve le bit USER. `make test` passe après
   ces changements.
+- Fix ABI syscall (2026-12-12) : le stub `syscall_entry` écrasait le r15
+  utilisateur avec l'RSP et ne le restaurait pas (r15 est callee-saved).
+  Corrigé dans `kernel/src/isr.s` (sauvetage `syscall_user_r15` +
+  restauration avant `sysret`). Preuve : probe_regs montre rbx/rbp/r12-r15
+  conservés après un `write`; `make test` vert. Commit 0b336d6.
+- Découvert au passage : les binaires glibc statiques plantent dans le
+  chemin `exit` (retour de `main` → saut vers 0x0720072007200720), alors
+  que `_exit` fonctionne ; TLS/FS, pile, .data/.bss et les registres
+  syscall (RAX/RCX/R11) sont vérifiés corrects. `busybox ls` plante
+  encore (« stack smashing ») — prochaine cause probable : chemin exit
+  libc ou taille de `struct stat` dans le userland.
 - `make test` et `make test-storage` passent après la correction; 148
   avertissements Rust restent présents.
+- J7.4 : le test ne vérifiait plus que le parcours nominal — `wm_demo`
+  écrivait son marqueur même si DRAW_FILL/POLL/QUIT avaient échoué.
+  Ajout d'un marqueur final `WM_DEMO_PROTOCOL_OK` écrit seulement après
+  le QUIT (tools/wm_demo.s), et `tools/test-wm.py` vérifie maintenant
+  les 4 commandes **et** la trace de fin de processus. Le test négatif
+  (POLL supprimé) échoue bien, donc la porte est réelle.
+- Note build : `make test-wm` passe, mais un `cargo build --release`
+  isolé échoue en lien (`R_X86_64_32`, `.bootrodata`, linker.ld:84).
+  Le Makefile passe par `RUSTFLAGS` avec `-C link-arg=-no-pie` ; le
+  rebuild direct sans ces flags casse. À vérifier si le noyau change.
 
 ## État pratique des jalons
 

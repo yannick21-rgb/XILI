@@ -22,9 +22,9 @@ RUSTFLAGS := -C no-redzone=yes -C panic=abort \
              -C link-arg=-nodefaultlibs \
              -C link-arg=-Wl,--exclude-libs=Scrt1.o \
              -C link-arg=-Wl,--gc-sections \
-             -C link-arg=-no-pie \
              -C link-arg=-Wl,--build-id=none \
-             -C link-arg=-T$(CURDIR)/kernel/linker.ld
+             -C link-arg=-T$(CURDIR)/kernel/linker.ld \
+             -C link-arg=-no-pie
 
 # QEMU avec le firmware UEFI (OVMF) : le BIOS est remplacé par OVMF.
 # ovmf-vars.fd est une copie modifiable du VARS fourni en lecture seule.

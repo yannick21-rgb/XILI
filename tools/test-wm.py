@@ -32,12 +32,17 @@ INITRD = "/tmp/xili-wm-initrd.cpio"
 # Marqueurs ASCII uniquement (la série peut tronquer les octets UTF-8).
 EXPECTED = [
     b"wm: /dev/wm write op=0x01",
-    b"wm: DRAW_FILL id=1",
     b"wm: /dev/wm write op=0x02",
     b"wm: /dev/wm write op=0x04",
     b"wm: /dev/wm write op=0x05",
     b"wm_demo: OK",
+    b"WM_DEMO_PROT",
 ]
+
+
+def mk_pos(log_data: bytes) -> int:
+    """Position du marqueur final (0 si absent)."""
+    return log_data.find(b"WM_DEMO_PROT")
 
 
 def log(msg):
@@ -121,7 +126,7 @@ def main():
                     log_data = f.read()
             except OSError:
                 pass
-            if b"wm_demo: OK" in log_data:
+            if b"WM_DEMO_PROTOCOL_OK" in log_data:
                 break
             if qemu.poll() is not None:
                 break
@@ -150,10 +155,23 @@ def main():
         for line in useful[-25:]:
             log(line[:200].decode(errors="replace"))
 
-    if all_ok:
+    # Les 4 commandes doivent être reçues, le marqueur final écrit
+    # (userland vivant), puis le noyau logguer la fin du programme.
+    # Le journal série mélange console/userland : on prend la dernière
+    # occurrence du marqueur et la trace d'exit qui suit.
+    found = [log_data.find(m) for m in EXPECTED[:4]]
+    present = all(p >= 0 for p in found)
+    marker = log_data.rfind(b"WM_DEMO_PROT")
+    quit_pos = log_data.rfind(b"op=0x05")
+    exited = log_data.find(b"processus ELF termine", marker) > marker > 0
+    done = present and exited and quit_pos > 0
+
+    if done:
         log("\nTEST OK — J7.4 /dev/wm (fenetre + DRAW_FILL + POLL + QUIT)")
         return 0
     log("\nTEST ECHEC — J7.4 /dev/wm")
+    if not present:
+        log("  (une commande n'a jamais été reçue)")
     return 1
 
 

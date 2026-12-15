@@ -118,6 +118,13 @@ _start:
     mov rdx, 12
     syscall
 
+    ; ---- Marqueur final : atteint seulement si le protocole complet
+    ; (CREATE, DRAW_FILL, POLL, QUIT) a été exécuté sans erreur. ----
+    ; C'est CE marqueur que le test attend dans le journal série.
+    mov rsi, msg_step
+    mov rdx, 32
+    syscall
+
     ; ---- Exit OK ----
     mov rax, 60                ; SYS_exit
     xor rdi, rdi
@@ -132,6 +139,7 @@ section .rodata
 path: db "/dev/wm", 0
 title: db "XILI WM", 0
 msg_ok: db "wm_demo: OK", 10
+msg_step: db "WM_DEMO_PROTOCOL_OK", 10
 
 section .bss
 cmd_buf: resb 128

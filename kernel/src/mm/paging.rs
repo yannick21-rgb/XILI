@@ -576,6 +576,28 @@ pub unsafe fn create_user_space() -> u64 {
     root_pa
 }
 
+/// Lit l'adresse physique de la page 4 Kio couvrant `va` dans la
+/// racine `root_pa`. Retourne 0 si la page n'est pas mappée.
+pub unsafe fn lookup_vaddr(root_pa: u64, va: u64) -> u64 {
+    let root = &mut *((root_pa + HIGHER_HALF) as *mut PageTable);
+    let e = root.entry(pml4_index(va));
+    if !e.is_present() {
+        return 0;
+    }
+    let pdpt = &mut *((e.addr() + HIGHER_HALF) as *mut PageTable);
+    let e2 = pdpt.entry(pdpt_index(va));
+    if !e2.is_present() {
+        return 0;
+    }
+    let pd = &mut *((e2.addr() + HIGHER_HALF) as *mut PageTable);
+    let e3 = pd.entry(pd_index(va));
+    if !e3.is_present() || e3.is_huge() {
+        return 0;
+    }
+    let pt = &mut *((e3.addr() + HIGHER_HALF) as *mut PageTable);
+    pt.entry(pt_index(va)).addr()
+}
+
 /// Active un espace : met à jour la racine utilisée par le logiciel
 /// puis charge CR3 (ce qui vide les TLB non globaux).
 pub unsafe fn switch_to(root_pa: u64) {

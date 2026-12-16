@@ -9,14 +9,16 @@ l'écosystème existant (musl, Alpine, Wayland, Mesa, Wine).
 
 ## État actuel
 
-Le noyau démarre en BIOS et UEFI sous QEMU. Les tests disponibles couvrent
+Le noyau démarre en BIOS et UEFI sous QEMU. Les tests documentés couvrent
 la mémoire, les interruptions, l'ordonnanceur, un shell ELF minimal, le
 stockage IDE/ext2 de démonstration, la détection virtio-net et le curseur
-graphique sous OVMF. Le projet n'est pas encore un système de bureau :
-l'initrd ne contient pas Alpine/BusyBox, le réseau utilisateur et le
-stockage racine restent incomplets, et il n'y a pas de compositeur graphique.
-Voir [project_state.md](project_state.md) et [docs/ROADMAP.md](docs/ROADMAP.md)
-pour les limites et travaux restants.
+graphique sous OVMF. BusyBox statique est disponible dans `assets/` et ses
+smoke tests `sh -c` et `exit 42` passent. `fork/wait4` passe (`make
+test-fork3`, 10/10) ; le test actuel de `ls` reste non concluant (porte au
+marqueur). XILI n'est pas encore un système de bureau : le réseau utilisateur
+et le stockage racine restent incomplets. Voir [project_state.md](project_state.md) pour les vérifications
+datées et les limites connues.
+Voir aussi [docs/ROADMAP.md](docs/ROADMAP.md) pour les jalons prévus.
 
 ```
 XILI - noyau x86-64 (Rust)
@@ -60,6 +62,10 @@ make test-uefi    # UEFI : les deux chemins sous OVMF (ISO + ESP)
 make test-storage # IDE/ext2 de démonstration
 make test-net     # détection de virtio-net seulement
 make test-j7-cursor # déplacement du curseur sous QEMU/OVMF
+make test-busybox # smoke test BusyBox sh -c + echo
+make test-busybox-exit # BusyBox sh -c 'exit 42'
+make test-busybox-ls # porte expérimentale, résultat non concluant
+make test-fork3   # sonde fork/wait4 (pid + statut 42)
 make clean
 ```
 
@@ -125,8 +131,10 @@ prouver que le noyau démarre sous un firmware UEFI.
 
 ## Prochaine étape
 
-**J2 — mémoire** : carte mémoire lue (✓), paging 4 niveaux + higher-half (✓),
-allocateur physique bitmap (✓), IDT/exceptions/#PF (✓), allocateur noyau slab
-kmalloc/kfree (✓ J2.5c), PIC remappé + timer 100 Hz + clavier (✓),
-planificateur à priorités avec aging + GPR complets (✓ J2.8).
-Reste : mmap/munmap/mprotect, APIC/SMP, puis J3 (syscall/sysret, ELF loader).
+**État actuel : consolidation de J3/J4.** Le noyau dispose du boot BIOS/UEFI,
+de la mémoire virtuelle, des interruptions, d'un ordonnanceur, d'un chargeur
+ELF et d'un sous-ensemble de l'ABI Linux. BusyBox `sh -c` et `exit 42`
+passent, et `fork/wait4` passe (`make test-fork3`, 10/10) ; `ls` n'est pas
+encore validé par une porte fiable.
+Le détail des résultats et la suite prioritaire sont dans
+[project_state.md](project_state.md) et [docs/ROADMAP.md](docs/ROADMAP.md).

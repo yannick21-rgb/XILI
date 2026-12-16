@@ -606,7 +606,14 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                 let argv: &[&str] = match option_env!("XILI_BUSYBOX_CMD") {
                     Some("cat") => &["busybox", "cat", "/hello.txt"],
                     Some("ls") => &["busybox", "ls", "/"],
-                    Some("shell_ls") => &["busybox", "sh", "-c", "ls /"],
+                    Some("lsa") => &["busybox", "ls", "-la", "/"],
+                    Some("exit42") => &["busybox", "sh", "-c", "exit 42"],
+                    Some("fork3") => &["probe_fork3"],
+                    // Mode interactif : sh lit son entrée standard (tty
+                    // série) et affiche son prompt. Aucune commande : il
+                    // boucle sur read() tant qu'on ne tape rien.
+                    Some("shell") => &["busybox", "sh"],
+                    Some("shcd") => &["busybox", "sh", "-c", "cd /; pwd; ls"],
                     _ => &["busybox", "sh", "-c", "echo XILI_BUSYBOX_SH_OK"],
                 };
                 run_initrd_elf_with_args("busybox", argv, user_stack_top);
@@ -713,7 +720,7 @@ fn run_ext2_elf_static(prog_ino: u32, interp_ino: Option<u32>, name: &str, user_
 
     console::print(format_args!("J4.2: execve depuis ext2 OK — entry={:#x} phdr={:#x} phnum={}\n", entry, elf_info.phdr_vaddr, elf_info.phnum));
     unsafe {
-        let task_id = crate::task::create_task(crate::syscall::user_task_entry, 1);
+        let task_id = crate::task::create_task(crate::syscall::ring3_entry, 1);
         if task_id < crate::task::MAX_TASKS {
             crate::syscall::register_user_task(task_id, entry, stack_top);
             crate::syscall::USER_TASK_ID = task_id;
@@ -799,7 +806,7 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
     // RSP=pile utilisateur top). `entry_ring3` n'est plus utilisée ici.
     unsafe {
         asm!("cli");
-        let task_id = crate::task::create_task(crate::syscall::user_task_entry, 1);
+        let task_id = crate::task::create_task(crate::syscall::ring3_entry, 1);
         if task_id < crate::task::MAX_TASKS {
             crate::syscall::register_user_task(task_id, entry, stack_top);
             crate::syscall::USER_TASK_ID = task_id;
@@ -814,28 +821,17 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
 
         // Reprise en anneneau 3 : RSP = saved_rsp (frame iretq sur la pile
         // utilisateur). `resume_ring3` lit le frame et fait l'iretq direct.
-        unsafe {
-            // Debug dump du frame iretq (les 5 mots de 8 octets) pour
-            // vérifier que CS=0x33, SS=0x2b, RSP=user_rsp avant l'iretq.
-            let saved_rsp = crate::task::TASKS[task_id].saved_rsp;
-            let frame = saved_rsp as *const u64;
-            let rip = unsafe { *frame.add(0) };
-            let cs  = unsafe { *frame.add(1) };
-            let rflags = unsafe { *frame.add(2) };
-            let user_rsp = unsafe { *frame.add(3) };
-            let ss  = unsafe { *frame.add(4) };
-            console::print(format_args!("DEBUG frame iretq: rip=0x{rip:016x} cs=0x{cs:016x} rflags=0x{rflags:016x} ss=0x{ss:016x} user_rsp=0x{user_rsp:016x}\n"));
-            let root = crate::task::TASKS[task_id].pml4;
-            if root != 0 {
-                mm::paging::switch_to(root);
-            }
-            core::arch::asm!(
-                "mov rsp, {0}",
-                "jmp resume_ring3",
-                in(reg) saved_rsp,
-                options(noreturn)
-            );
+        let saved_rsp = crate::task::TASKS[task_id].saved_rsp;
+        let root = crate::task::TASKS[task_id].pml4;
+        if root != 0 {
+            mm::paging::switch_to(root);
         }
+        core::arch::asm!(
+            "mov rsp, {0}",
+            "jmp resume_ring3",
+            in(reg) saved_rsp,
+            options(noreturn)
+        );
     }
 }
 

@@ -306,9 +306,8 @@ fn sys_fork(gpr_ptr: u64) -> i64 {
     // un frame GPR noyau et is_user=false ; un tick entre create_task et
     // le marquage is_user=true pourrait élire une tâche à moitié
     // initialisée -> iretq avec CS=0 (#GP index 0).
-    unsafe { core::arch::asm!("cli") };
-
-    // 1. Créer une nouvelle tâche dans le scheduler.
+    // 1. Créer une nouvelle tâche enfant dont le point d'entrée reçoit
+    //    le pid et le contexte parent via les statiques ci-dessous.
     let child_task_id = unsafe { task::create_task(fork_child_entry, 2) };
     if child_task_id >= task::MAX_TASKS {
         unsafe { core::arch::asm!("sti") };
@@ -339,13 +338,13 @@ fn sys_fork(gpr_ptr: u64) -> i64 {
         TASK_STATE[child_task_id] = 1; // Ready
     }
 
-    // 4. Copier le contexte userland du parent dans l'enfant (J4-C
-    // coopératif) : copie du bloc GPR de syscall_entry (15×u64, offsets
-    // i*8 — RAX=0, RCX=RIP, R11=RFLAGS, R15=user RSP). L'enfant reprend
-    // après le syscall fork avec RAX=0 ; le parent continue avec RAX=pid.
-    // L'enfant reçoit AUSSI sa propre pile userland (copie de la zone
-    // active du parent) : sans elle, parent et enfant partagent la même
-    // pile et s'écrasent l'adresse de retour (corruption).
+    // 4. Copier le contexte userland du parent dans l'enfant : le bloc
+    //    GPR de syscall_entry (15×u64, offsets i*8 — RAX=0, RCX=RIP,
+    //    R11=RFLAGS, R15=user RSP). L'enfant reprend après le fork
+    //    avec RAX=0 ; le parent continue avec RAX=pid.
+    //    Pile séparée : la page de pile active est copiée dans
+    //    USER_STACKS (espace noyau) puis mappée dans l'espace de
+    //    l'enfant au même endroit virtuel.
     unsafe {
         let mut gprs = [0u64; 15];
         for i in 0..15 {
@@ -353,42 +352,72 @@ fn sys_fork(gpr_ptr: u64) -> i64 {
         }
         gprs[0] = 0; // RAX = 0 pour l'enfant
 
-        // Pile séparée : copie 4 Kio à partir du RSP parent, placée en
-        // haut de la pile enfant, RSP ajusté d'autant.
-        let parent_rsp = gprs[14]; // R15 = user RSP
+        let parent_rsp = gprs[14];
         const COPY: usize = 4096;
+        let stack_top = 0x7ffffffff000u64;
+        if parent_rsp >= stack_top {
+            return -14; // -EFAULT
+        }
+        let copy_len = (stack_top - parent_rsp).min(COPY as u64) as usize;
+        let page_va = parent_rsp & !0xFFF;
+        let parent_root = task::TASKS[parent_task].pml4;
+        let phys = crate::mm::paging::lookup_vaddr(parent_root, page_va);
+        if phys == 0 {
+            return -14; // -EFAULT
+        }
+
+        // Pile enfant : USER_STACKS (espace noyau), 2 pages.
         let slot = child_task_id % MAX_USER_STACKS;
         let child_base = core::ptr::addr_of_mut!(USER_STACKS[slot]).cast::<u8>() as u64;
-        let child_rsp = child_base + 8192 - COPY as u64;
-        core::ptr::copy_nonoverlapping(parent_rsp as *const u8, child_rsp as *mut u8, COPY);
-        gprs[14] = child_rsp;
+        const HIGHER_HALF: u64 = 0xffff_8000_0000_0000;
+        let stack_phys = child_base - HIGHER_HALF;
+        let stack_user_top = 0x7ffffffff000u64;
+
+        // Espace d'adressage propre pour l'enfant.
+        let child_root = {
+            let t = &mut task::TASKS[child_task_id];
+            t.pml4 = crate::mm::paging::create_user_space();
+            t.pml4
+        };
+
+        let kernel_root = crate::mm::paging::kernel_root();
+        let cur_root = crate::mm::paging::current_root();
+        if kernel_root != 0 && kernel_root != cur_root {
+            crate::mm::paging::switch_to(kernel_root);
+        }
+        crate::mm::paging::map_page(page_va, phys, 0x67);
+        let child_rsp = child_base + 8192 - copy_len as u64;
+        core::ptr::copy_nonoverlapping(page_va as *const u8, child_rsp as *mut u8, copy_len);
+        crate::mm::paging::unmap_page(page_va);
+
+        crate::mm::paging::switch_to(child_root);
+        crate::mm::paging::map_page(stack_user_top, stack_phys + 0x1000, 0x67);
+        crate::mm::paging::map_page(stack_user_top - 0x1000, stack_phys, 0x67);
+        crate::mm::paging::switch_to(kernel_root);
+        // RSP utilisateur de l'enfant : fin de pile moins les octets copiés.
+        gprs[14] = stack_user_top - copy_len as u64;
 
         CTXS[child_task_id] = Some(SavedCtx { gprs, pid });
 
-        // Marquer la tâche enfant comme userland (pour l'observabilité ;
-        // le scheduler timer l'exclut, voir task.rs).
-        let child_task = &mut task::TASKS[child_task_id];
-        child_task.is_user = true;
-        child_task.priority = 2;
-        child_task.age = 0;
-        // Espace d'adressage propre : le parent et l'enfant peuvent
-        // mapper la même VA sur des pages physiques différentes.
-        child_task.pml4 = crate::mm::paging::create_user_space();
-
+        // Marquer la tâche enfant comme userland.
+        {
+            let child_task = &mut task::TASKS[child_task_id];
+            child_task.is_user = true;
+            child_task.priority = 2;
+            child_task.age = 0;
+        }
         // Dans le parent, RAX = pid de l'enfant.
         set_gpr(gpr_ptr, SYS_RAX, pid as u64);
     }
 
-    unsafe { core::arch::asm!("sti") };
-
-    // 5. Retourner le PID enfant au parent.
+    // 5. Retourner le PID enfant au parent. (no sti; stub cli)
     pid as i64
 }
 
-/// Point d'entrée de la tâche userland : démare le programme en ring 3.
+/// Point d'entrée d'une tâche userland créée par le noyau (multitâche).
 ///
-/// Le frame iretq a été préparé par `register_user_task` au sommet de
-/// la pile de la tâche. On saute au stub de reprise, qui fait `iretq`.
+/// Charge l'espace d'adressage et la pile sauvegardés de la tâche,
+/// puis reprend en annulaire 3 sur son frame iretq.
 pub extern "C" fn user_task_entry() -> ! {
     unsafe {
         let task_id = task::CURRENT;
@@ -405,15 +434,31 @@ pub extern "C" fn user_task_entry() -> ! {
     }
 }
 
-/// Point d'entrée de la tâche enfant après fork.
-///
-/// Le frame iretq a été copié par `sys_fork` depuis la tâche du
-/// parent. On saute au stub de reprise.
 pub extern "C" fn fork_child_entry() -> ! {
     unsafe {
         let child_task_id = task::CURRENT;
-        let rsp = task::TASKS[child_task_id].saved_rsp;
-        let root = task::TASKS[child_task_id].pml4;
+        let tsk = &task::TASKS[child_task_id];
+        let rsp = tsk.saved_rsp;
+        let root = tsk.pml4;
+        if root != 0 { crate::mm::paging::switch_to(root); }
+
+        core::arch::asm!(
+            "mov rsp, {0}",
+            "jmp resume_ring3",
+            in(reg) rsp,
+            options(noreturn)
+        );
+    }
+}
+
+/// Entrée ring3 d'un processus (J4-C) : le frame iretq a déjà été posé
+/// sur la pile utilisateur par `register_user_task`, on repart avec lui.
+pub extern "C" fn ring3_entry() -> ! {
+    unsafe {
+        let child_task_id = task::CURRENT;
+        let tsk = &task::TASKS[child_task_id];
+        let rsp = tsk.saved_rsp;
+        let root = tsk.pml4;
         if root != 0 { crate::mm::paging::switch_to(root); }
 
         core::arch::asm!(
@@ -453,13 +498,13 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
     let user_rip = core::ptr::read_volatile((gpr_ptr + 16) as *const u64);
     let user_rsp = core::ptr::read_volatile((gpr_ptr + 112) as *const u64);
 
-    let task = &mut task::TASKS[task_id];
+    let tsk = &mut task::TASKS[task_id];
     // Un contexte déjà sauvegardé au format IRQ par une préemption ne
     // doit pas être écrasé par un frame court (les deux se chevauchent).
-    if task.irq_frame {
+    if tsk.irq_frame {
         return;
     }
-    let stack_top = task.stack.as_ptr() as u64 + task::TASK_STACK_SIZE as u64;
+    let stack_top = tsk.stack.as_ptr() as u64 + task::TASK_STACK_SIZE as u64;
 
     // Frame iretq en haut de pile : [rip][cs][rflags][rsp][ss].
     let rsp = stack_top - 40;
@@ -470,14 +515,10 @@ pub unsafe fn save_user_context(task_id: usize, gpr_ptr: u64) {
     core::ptr::write_volatile(frame.add(3), user_rsp);   // rsp
     core::ptr::write_volatile(frame.add(4), 0x2b);       // ss = USER_DS|RPL3
 
-    task.saved_rsp = rsp;
-    task.is_user = true;
+    tsk.saved_rsp = rsp;
+    tsk.is_user = true;
 }
-///
-// Construit un frame d'interruption factice (rip = adresse de reprise,
-// cs = USER_CS, rflags = IF) sur la pile de la tâche, puis la rend
-// courante. Le `syscall` qui a déclenché l'enregistrement reprendra
-// sur ce frame.
+
 pub unsafe fn register_user_task(task_id: usize, user_rip: u64, user_rsp: u64) {
     // Un espace par tâche userland : les mappings ELF déjà posés dans
     // l'espace courant sont copiés, puis CR3 chargé avant le iretq.
@@ -535,7 +576,8 @@ pub unsafe fn spawn_user(name: &[u8], stack_base: u64) -> Option<usize> {
     }
 
     let (entry, stack) = load_from_initrd(name, stack_base)?;
-    let id = crate::task::create_task(user_task_entry, 2);
+    // Entrée dédiée : reprend le frame iretq posé par register_user_task.
+    let id = unsafe { crate::task::create_task(fork_child_entry, 2) };
     if id >= crate::task::MAX_TASKS {
         crate::mm::paging::switch_to(saved_root);
         return None;
@@ -669,6 +711,12 @@ fn sys_wait4(pid: i64, wstatus: u64, _options: u64) -> i64 {
         }
         unsafe {
             PROCESSES[i] = None;
+            // Nettoyage de la tâche enfant : sinon le scheduler / le
+            // chemin de sortie (pf_test) peut encore la voir zombie
+            // avec un contexte périmé (#DF après la sortie du parent).
+            let task_id = proc.task_id;
+            TASK_STATE[task_id] = 0;
+            CTXS[task_id] = None;
         }
         return proc.pid as i64;
     }
@@ -2367,6 +2415,7 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
     };
     // Écrire la valeur de retour dans le slot RAX.
     unsafe { set_gpr(gpr_ptr, SYS_RAX, ret as u64) };
+
 
 
     // J4-C coopératif : appliquer un switch demandé (wait4 -> enfant,

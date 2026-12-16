@@ -308,6 +308,7 @@ pub extern "C" fn handle_exception(frame: *const ExceptionFrame) -> ! {
         console::print(format_args!("         (double fault — pile IST1)\n"));
     }
 
+
     // Diagnostic pile utilisateur (les stubs sysret gardent le dernier RSP).
     if f.cs & 3 != 0 {
         let usr = unsafe { current_user_rsp };

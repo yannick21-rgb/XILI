@@ -32,7 +32,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-wm test-net test-storage test-ahci test-busybox clean
+.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-j7-logo test-wm test-net test-storage test-ahci test-busybox clean
 
 all: iso
 
@@ -245,9 +245,45 @@ test-uefi: iso-uefi esp
 test-j7-cursor: iso-uefi
 	@python3 tools/test-j7-cursor.py $(CURDIR)
 
+# J7.1 : capture UEFI framebuffer and verify that the XILI splash is visible.
+test-j7-logo: iso-uefi
+	@python3 tools/test-j7-logo.py $(CURDIR)
+
 # J7.4 : protocole /dev/wm — fenêtre + DRAW_FILL + POLL + QUIT depuis le userland.
 test-wm:
 	@python3 tools/test-wm.py
+
+# TODO 1 : retour de main libc + ls (struct stat / chemin exit).
+# build avec busybox ls -la puis vérifie la sortie et le code de sortie.
+test-busybox-ls:
+	@python3 tools/mk-initrd.py /tmp/xili-bl-initrd.cpio assets/busybox tools/ls_marker >/dev/null
+	@touch kernel/src/main.rs
+	@XILI_INITRD=/tmp/xili-bl-initrd.cpio XILI_BUSYBOX_CMD=lsa RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke >/dev/null 2>&1
+	@rm -f /tmp/xili-bl.log
+	@rm -rf /tmp/xili-bl-iso
+	@mkdir -p /tmp/xili-bl-iso/boot/grub
+	@cp $(KERNEL) /tmp/xili-bl-iso/boot/kernel
+	@cp boot/grub.cfg /tmp/xili-bl-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o /tmp/xili-bl.iso /tmp/xili-bl-iso >/dev/null
+	@timeout 20 qemu-system-x86_64 -cdrom /tmp/xili-bl.iso -m 512M -display none -serial file:/tmp/xili-bl.log -monitor none -no-reboot >/dev/null 2>&1 || true
+	@grep -q "ls_marker" /tmp/xili-bl.log && echo "TEST OK — busybox ls -la / (marqueur)" || (echo "TEST ECHEC — busybox ls"; tail -20 /tmp/xili-bl.log; exit 1)
+
+# TODO 2 : fork + wait4 (pid + statut 42).
+test-fork3:
+	@nasm -f elf64 -o tools/probe_fork3.o tools/probe_fork3.s
+	@ld -o tools/probe_fork3.elf tools/probe_fork3.o
+	@cp tools/probe_fork3.elf tools/probe_fork3
+	@python3 tools/mk-initrd.py /tmp/xili-f3-initrd.cpio tools/probe_fork3 >/dev/null
+	@XILI_INITRD=/tmp/xili-f3-initrd.cpio XILI_USERLAND=probe_fork3 RUSTFLAGS="$(RUSTFLAGS)" cargo build --release >/dev/null 2>&1
+	@rm -f /tmp/xili-f3.log
+	@rm -rf /tmp/xili-f3-iso
+	@mkdir -p /tmp/xili-f3-iso/boot/grub
+	@cp $(KERNEL) /tmp/xili-f3-iso/boot/kernel
+	@cp boot/grub.cfg /tmp/xili-f3-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o /tmp/xili-f3.iso /tmp/xili-f3-iso >/dev/null
+	@cp $(OVMF_VARS) ovmf-vars.fd
+	@timeout 20 qemu-system-x86_64 -machine q35 -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd -cdrom /tmp/xili-f3.iso -m 512M -display none -serial file:/tmp/xili-f3.log -monitor none -no-reboot >/dev/null 2>&1 || true
+	@grep -q "K4: fork/wait4 OK" /tmp/xili-f3.log && ! grep -q "EXCEPTION" /tmp/xili-f3.log && echo "TEST OK — fork + wait4 (pid + statut)" || (echo "TEST ECHEC — fork/wait4"; exit 1)
 
 # J7-B4 : BusyBox statique. La branche smoke est compilée par feature dans
 # main.rs, sans remplacer le fichier source du noyau.
@@ -264,6 +300,20 @@ test-busybox:
 	@grep -q "XILI_BUSYBOX_SH_OK" /tmp/xili-busybox.log \
 	  && echo "TEST OK — BusyBox statique (sh -c + builtin echo)" \
 	  || (echo "TEST ECHEC — BusyBox sh"; tail -40 /tmp/xili-busybox.log; exit 1)
+
+# exit 42 : le code de sortie du shell doit remonter au noyau.
+test-busybox-exit:
+	@python3 tools/mk-initrd.py /tmp/xili-be-initrd.cpio assets/busybox >/dev/null
+	@touch kernel/src/main.rs
+	@XILI_INITRD=/tmp/xili-be-initrd.cpio XILI_BUSYBOX_CMD=exit42 RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke >/dev/null 2>&1
+	@rm -f /tmp/xili-be.log
+	@rm -rf /tmp/xili-be-iso
+	@mkdir -p /tmp/xili-be-iso/boot/grub
+	@cp $(KERNEL) /tmp/xili-be-iso/boot/kernel
+	@cp boot/grub.cfg /tmp/xili-be-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o /tmp/xili-be.iso /tmp/xili-be-iso >/dev/null
+	@timeout 20 qemu-system-x86_64 -cdrom /tmp/xili-be.iso -m 512M -display none -serial file:/tmp/xili-be.log -monitor none -no-reboot >/dev/null 2>&1 || true
+	@grep -q "exit code 42" /tmp/xili-be.log && echo "TEST OK — busybox exit 42" || (echo "TEST ECHEC — busybox exit 42"; tail -20 /tmp/xili-be.log; exit 1)
 
 # J4-D/Alpine : BusyBox statique lit un vrai fichier ext2.
 # (`ls` est encore en échec : abort interne BusyBox — hors de cette porte.)

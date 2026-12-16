@@ -1,6 +1,6 @@
 # État actuel du projet XILI
 
-Mis à jour le 2026-11-16 après les tests BIOS, BusyBox et VFS ext2.
+Mis à jour le 2026-12-16 après vérification des tests BusyBox et fork/wait4.
 
 ## Résumé
 
@@ -8,15 +8,36 @@ XILI est un noyau x86-64 Rust `no_std` qui démarre sous GRUB Multiboot2,
 initialise la mémoire, les interruptions, un ordonnanceur élémentaire, le
 VFS et des pilotes de démonstration. Il atteint un shell utilisateur
 minimal. Ce n'est pas encore un OS utilisable comme système de bureau.
-`assets/busybox` est présent; `busybox sh -c 'echo …'` passe maintenant le
-smoke test. Cela ne valide pas encore `ls`, `cat`, le mode interactif ni un
-environnement Unix complet.
+`assets/busybox` est présent. Le smoke test `sh -c 'echo …'` et le retour
+`exit 42` passent. Le comportement de `ls` reste à confirmer : sa porte de
+test actuelle accepte un marqueur même si le processus affiche ensuite un
+diagnostic de blocage. Le mode interactif et un environnement Unix complet
+ne sont pas validés.
 
-## Validé dans cette session
+## Vérifié le 2026-12-16
 
-- `make test` : BIOS atteint le shell, passe les gates mémoire/ordonnanceur
-  et détecte clavier + souris PS/2.
-- `make test-uefi` : démarrage réussi depuis l'ISO UEFI et l'image ESP.
+- `make test-busybox-exit` : **réussi**. `busybox sh -c 'exit 42'` remonte
+  bien le code 42 au noyau.
+- `make test-busybox-ls` : **porte non concluante**. La cible affiche
+  `TEST OK` parce qu'elle cherche `ls_marker`; le journal
+  `/tmp/xili-bl.log` contient ensuite un diagnostic de blocage. La sortie
+  réelle de `ls` et sa terminaison propre ne sont donc pas validées.
+- `make test-fork3` : **réussi 10/10** (après la correction de la pile de
+  retour ring 0 dans `isr.s` et le recopiage frais d'OVMF_VARS dans le
+  Makefile). Le probe imprime K0→K4 (PID du parent, statut 42) sans
+  exception.
+- Relancés le 2026-12-16 : `make test`, `make test-uefi` (ISO et ESP),
+  `make test-storage`, `make test-ahci`, `make test-net`, `make test-j4a`,
+  `make test-j7-cursor`, `make test-wm`, `make test-busybox`,
+  `make test-busybox-exit` et `make test-alpine` passent. `make
+  test-busybox-ls` reste non concluant (porte au marqueur).
+- Les changements de `Makefile` et `kernel/src/{idt.rs,isr.s,main.rs,mm/paging.rs,syscall.rs}` sont validés par la suite ci-dessus et commités ; `tools/ls_marker` est un fixture de test.
+
+## Éléments validés antérieurement
+
+- État historique (vérifié précédemment) : `make test` atteint les gates
+  BIOS documentées et `make test-uefi` démarre depuis l'ISO UEFI et l'image
+  ESP. Ces deux suites n'ont pas été relancées le 2026-12-16.
 - `make test-storage` : lecture/écriture de test IDE + ext2 réussie.
 - `make test-storage` : montage explicite de la racine ext2, lookup/lecture de
   `/hello.txt` et découverte via `getdents64` passent (`J6.2b`, `J6.3`, `J6.4`).
@@ -45,12 +66,10 @@ environnement Unix complet.
   Corrigé dans `kernel/src/isr.s` (sauvetage `syscall_user_r15` +
   restauration avant `sysret`). Preuve : probe_regs montre rbx/rbp/r12-r15
   conservés après un `write`; `make test` vert. Commit 0b336d6.
-- Découvert au passage : les binaires glibc statiques plantent dans le
-  chemin `exit` (retour de `main` → saut vers 0x0720072007200720), alors
-  que `_exit` fonctionne ; TLS/FS, pile, .data/.bss et les registres
-  syscall (RAX/RCX/R11) sont vérifiés corrects. `busybox ls` plante
-  encore (« stack smashing ») — prochaine cause probable : chemin exit
-  libc ou taille de `struct stat` dans le userland.
+- Le statut historique indiquait un plantage des binaires statiques sur le
+  chemin `exit`. La porte ajoutée depuis valide maintenant `exit 42` pour
+  BusyBox; cela ne prouve pas encore le retour général de `main` pour des
+  programmes glibc. `ls` reste non validé (voir les résultats ci-dessus).
 - `make test` et `make test-storage` passent après la correction; 148
   avertissements Rust restent présents.
 - J7.4 : le test ne vérifiait plus que le parcours nominal — `wm_demo`
@@ -70,8 +89,8 @@ environnement Unix complet.
 |---|---|---|
 | Boot BIOS/UEFI | Fonctionne dans QEMU | Chargeur GRUB, pas d'essai matériel réel |
 | Mémoire/interruptions | Gates QEMU passent, isolation J2.9 validée (PML4 par tâche) | allocateur buddy, UEFI maison, durcissement |
-| Processus/shell | ELF de test, shell minimal et préemption J3.6 (2 processus ring 3) démarrent | shell ne fournit pas les commandes usuelles; PID par tâche, wait4 complet |
-| Userland Linux | Partiel : BusyBox `cat` sur ext2 + `sh -c` validés | `ls` abort, Alpine complète, sh interactif |
+| Processus/shell | ELF de test, shell minimal et préemption documentés; BusyBox `exit 42` passe, fork/wait4 passe (test-fork3 10/10) | `ls` n'a pas de porte fiable; shell interactif et comportement général de sortie à valider |
+| Userland Linux | Partiel : BusyBox `sh -c`, `exit 42` et lecture de fichier ext2 documentés | `ls` n'a pas de porte fiable; Alpine complète et shell interactif absents/non validés |
 | Réseau | Détection et pilotes/protocoles partiels | test-net ne couvre que la détection; pas de réseau utilisateur complet/TLS |
 | Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent; lecture DMA AHCI (SATA port 0) validée sous QEMU (`make test-ahci`, J6.5) | Permissions, erreurs disque, écriture AHCI, NVMe, matériel réel |
 | Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2 validés ; mini-compositeur `/dev/wm` validé en J7.4 | vsync, animations, redimensionnement, Wayland, DRM/KMS ni GPU accéléré |
@@ -85,8 +104,8 @@ environnement Unix complet.
    présentée comme une validation fonctionnelle.
 2. Finir le stockage de base : gérer les erreurs E/S et revalider la
    persistance après redémarrage.
-3. Compléter l'ABI et le VFS : valider `exit`, `ls`, `cat`, puis le mode
-   interactif de `busybox sh` et plusieurs processus.
+3. Réparer la porte `ls` pour vérifier la sortie et la terminaison, puis
+   valider le shell interactif et les processus multiples.
 4. Stabiliser mémoire, processus, signaux, fichiers et sockets avant
    d'entamer Wine ou un bureau Wayland.
 5. Continuer J7 avec une API d'entrée utilisateur vérifiée, puis

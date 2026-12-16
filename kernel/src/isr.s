@@ -273,6 +273,7 @@ syscall_entry:
     # Sauvegarder user RSP avant de changer de pile.
     movq %rsp, %r15                # r15 = user RSP (temporaire)
     leaq syscall_stack_top(%rip), %rsp  # switch vers pile noyau
+    cli                                # IRQ masquées, comme l'irq_common
 
     # Pousser les 15 GPRs — même ordre que irq_common (r15 → rax).
     # r15 contient user RSP (pour le restaurer avant sysret).
@@ -339,11 +340,11 @@ ring0_return:
     movb $0, SYSCALL_TEST_DONE(%rip)
     movb $0, EXIT_REQUESTED(%rip)
     # Retour en anneau 0 — jmp direct vers la fonction ring-0.
-    # iretq non utilisable : QEMU TCG 8.2 helper_syscall charge CS depuis
-    # STAR[47:32] (KERNEL_DS=0x10) au lieu de STAR[63:48] (KERNEL_CS=0x38),
-    # puis iretq #GP car le CS courant (0x10, segment données) n'est pas
-    # un segment code. Contournement : jmp direct vers la fonction ring-0.
-    movq %r15, %rsp
+    # iretq non utilisable : QEMU TCG 8.2 charge CS depuis STAR[47:32]
+    # (KERNEL_DS=0x10) au lieu de STAR[63:48] (KERNEL_CS=0x38), puis
+    # iretq #GP. On repart sur la pile noyau (r15 est la RSP user) et
+    # saute directement vers la fonction ring-0.
+    leaq syscall_stack_top(%rip), %rsp
     jmp *%rcx
 
 sysret_return:

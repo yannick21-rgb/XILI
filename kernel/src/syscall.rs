@@ -597,6 +597,7 @@ pub unsafe fn load_from_initrd(name: &[u8], stack_top: u64) -> Option<(u64, u64)
     let (data, size) = crate::initrd::find(name)?;
     let elf_data = core::slice::from_raw_parts(data, size);
     let elf_info = crate::elf::load_elf(elf_data)?;
+    set_user_brk_base(elf_info.brk_base);
 
     // Interpréteur : charger ld-musl et démarrer sur son entrée.
     if elf_info.interp_name_len > 0 {
@@ -1076,9 +1077,25 @@ const SYS_R11: usize = 80;  // user RFLAGS (saved by syscall)
 /// adresses appartiennent au noyau (higher-half). Les buffers
 /// utilisateurs doivent rester sous cette limite.
 const USER_SPACE_TOP: u64 = 0x0000_8000_0000_0000;
-const USER_BRK_BASE: u64 = 0x6000_0000;
-static mut USER_BRK: u64 = USER_BRK_BASE;
-static mut USER_BRK_MAPPED: u64 = USER_BRK_BASE;
+const USER_BRK_BASE_DEFAULT: u64 = 0x7001_0000;
+static mut USER_BRK_BASE: u64 = USER_BRK_BASE_DEFAULT;
+static mut USER_BRK: u64 = USER_BRK_BASE_DEFAULT;
+static mut USER_BRK_MAPPED: u64 = USER_BRK_BASE_DEFAULT;
+
+/// Initialise la base du brk pour un nouveau programme : c'est la fin
+/// des segments LOAD (dont le TLS/BSS), alignée page. Sans cela, le
+/// heap pouvait chevaucher le TLS (canary de pile corrompu).
+pub fn set_user_brk_base(base: u64) {
+    // Le heap doit démarrer au-dessus du TLS/TCB alloué par la libc
+    // (souvent base+0x380) et au-dessus des segments LOAD : un base
+    // calculé sur le PT_LOAD seul peut laisser le heap chevaucher le TLS.
+    let base = core::cmp::max(base, 0x7001_0000);
+    unsafe {
+        USER_BRK_BASE = base;
+        USER_BRK = base;
+        USER_BRK_MAPPED = base;
+    }
+}
 
 /// Vérifie qu'un buffer `[addr, addr + len)` est entièrement dans
 /// l'espace utilisateur. Renvoie false si le pointeur est invalide ou
@@ -2318,7 +2335,9 @@ pub extern "C" fn handle_syscall(gpr_ptr: u64) {
         SYS_SENDFILE => sys_sendfile(arg1, arg2, arg3, arg4),
         SYS_WRITEV => sys_writev(arg1, arg2, arg3),
         SYS_WRITE => sys_write(arg1, arg2, arg3),
-        SYS_OPEN => -38,  // -ENOSY (deprecated, use SYS_OPENAT)
+        // Linux conserve `open` (2) sur x86-64 ; musl static l'utilise pour
+        // cat. Les deux appels partagent la même résolution VFS/initrd.
+        SYS_OPEN => sys_openat(-100, arg1, arg2, arg3),
         SYS_OPENAT => sys_openat(arg1 as i64, arg2, arg3, arg4),
         SYS_CLOSE => sys_close(arg1),
         SYS_BRK => sys_brk(arg1),

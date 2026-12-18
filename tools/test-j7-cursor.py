@@ -188,12 +188,11 @@ def main():
         print("ECHEC: aucun pixel change -> le curseur n'a pas bouge")
         return 1
 
-    # Verdict strict : le curseur (12x19) part du centre de l'ecran et doit
-    # s'etre deplace de MOVES*DX en x et de MOVES*DY en y (Y vers le bas).
-    # La bbox couvre l'union de l'ancienne et de la nouvelle position.
+    # Le splash recouvre le pointeur initial au centre. Après les mouvements,
+    # seul le pointeur à sa position finale apparaît dans la capture B.
     cx, cy = w // 2, h // 2
-    exp_x0, exp_x1 = cx, cx + MOVES * DX + 11
-    exp_y0, exp_y1 = cy, cy + MOVES * DY + 18
+    exp_x0, exp_x1 = cx + MOVES * DX, cx + MOVES * DX + 11
+    exp_y0, exp_y1 = cy + MOVES * DY, cy + MOVES * DY + 18
     ok = (abs(min(xs) - exp_x0) <= 2 and abs(max(xs) - exp_x1) <= 2
           and abs(min(ys) - exp_y0) <= 2 and abs(max(ys) - exp_y1) <= 2)
     print(f"bbox attendue : x {exp_x0}..{exp_x1}  y {exp_y0}..{exp_y1}")

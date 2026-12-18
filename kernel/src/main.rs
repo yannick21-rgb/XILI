@@ -546,9 +546,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     if _fb_ok {
         console::print(format_args!("J7.1: framebuffer OK\n"));
         unsafe { crate::fb::cursor_init() };
+        // Laisse le splash propre à l'écran après avoir mémorisé son fond
+        // sous le curseur ; le premier mouvement souris fera apparaître le
+        // pointeur à son nouvel emplacement sans abîmer le logo.
+        unsafe { crate::fb::draw_xili_splash() };
         console::print(format_args!("J7.6: curseur OK\n"));
         // Initialiser le mini-compositor (J7.4+)
         unsafe { crate::wm::init(crate::fb::width(), crate::fb::height()) };
+        // AUTOSTART : le bureau (barre/panneau/dock) est peint automatiquement.
+        unsafe { crate::wm::paint() };
     } else {
         console::print(format_args!("J7.1: framebuffer absent ou echec\n"));
     }
@@ -609,6 +615,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
                     Some("lsa") => &["busybox", "ls", "-la", "/"],
                     Some("exit42") => &["busybox", "sh", "-c", "exit 42"],
                     Some("fork3") => &["probe_fork3"],
+                    Some("mini") => &["mini"],
                     // Mode interactif : sh lit son entrée standard (tty
                     // série) et affiche son prompt. Aucune commande : il
                     // boucle sur read() tant qu'on ne tape rien.
@@ -678,6 +685,10 @@ fn run_ext2_elf_static(prog_ino: u32, interp_ino: Option<u32>, name: &str, user_
             loop { unsafe { asm!("hlt") } }
         }
     };
+
+    // Heap = fin des segments LOAD (TLS/BSS inclus), sinon le brk
+    // chevauche le TLS et corrompt le canary de pile.
+    crate::syscall::set_user_brk_base(elf_info.brk_base);
 
     let (entry, stack_top) = if elf_info.interp_name_len > 0 {
         let interp_name = &elf_info.interp_name[..elf_info.interp_name_len];
@@ -755,6 +766,9 @@ fn run_initrd_elf_with_args(name: &str, argv: &[&str], user_stack_top: u64) -> !
             loop { unsafe { asm!("hlt") } }
         }
     };
+
+    // Heap = fin des segments LOAD (TLS/BSS inclus).
+    crate::syscall::set_user_brk_base(elf_info.brk_base);
 
     // Interpréteur (ld-musl) : on démarre sur son entrée, pas sur celle
     // du programme. AT_BASE pointe sur la base de l'interpréteur.

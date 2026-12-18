@@ -273,6 +273,68 @@ pub fn free_page(paddr: usize) {
     }
 }
 
+/// Alloue `n` pages **contiguës** en bas mémoire (0..1 Gio, zone
+/// identity-mappée par le noyau). Retourne l'adresse physique de base.
+///
+/// Sert aux surfaces de fenêtre (buffer `w*h*4` octets) qui dépassent
+/// ce que le slab peut fournir en un seul bloc : le slab est une
+/// free-list de blocs de taille page, un bloc de plusieurs mégaoctets
+/// n'y existe pas. Ici on cherche un run de `n` pages libres consécutives
+/// dans la zone basse (identity map), ce qui donne un buffer contigu
+/// virtuel == physique (0..1 Gio).
+///
+/// # Sécurité
+///
+/// Ne bloque pas : si aucun run de `n` pages n'est disponible, retourne
+/// `None` (l'appelant échoue proprement). Utilisé en contexte sédentaire.
+pub unsafe fn alloc_contiguous(n: usize) -> Option<usize> {
+    if n == 0 || n > MAX_PAGES {
+        return None;
+    }
+    // L'identity map ne couvre que 0..1 Gio : on exige le run entier en dessous.
+    let low_pages = (0x4000_0000 / PAGE_SIZE) as usize; // 262144 pages = 1 Gio
+    let limit = core::cmp::min(MAX_PAGES, low_pages);
+    let bits = unsafe { &mut *core::ptr::addr_of_mut!(BITMAP) };
+
+    let mut run_start: Option<usize> = None;
+    let mut run_len = 0usize;
+    for page in 0..limit {
+        let w = word_of(page);
+        let m = mask_of(page);
+        if bits[w] & m == 0 {
+            if run_start.is_none() {
+                run_start = Some(page);
+            }
+            run_len += 1;
+            if run_len == n {
+                let start = run_start.unwrap();
+                for p in start..start + n {
+                    let ww = word_of(p);
+                    let mm = mask_of(p);
+                    bits[ww] |= mm;
+                }
+                FREE = FREE.wrapping_sub(n as u32);
+                USED = USED.wrapping_add(n as u32);
+                return Some(start * PAGE_SIZE);
+            }
+        } else {
+            run_start = None;
+            run_len = 0;
+        }
+    }
+    None
+}
+
+/// Libère `n` pages contiguës à l'adresse physique `base` (allouées par
+/// [`alloc_contiguous`]). Idempotent au niveau page via [`free_page`].
+pub unsafe fn free_contiguous(base: usize, n: usize) {
+    let start = page_of(base as u64);
+    let end = core::cmp::min(start + n, MAX_PAGES);
+    for page in start..end {
+        free_page(page * PAGE_SIZE);
+    }
+}
+
 /// Nombre de pages libres.
 pub fn free_pages() -> u32 {
     unsafe { FREE }

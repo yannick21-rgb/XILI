@@ -98,6 +98,8 @@ pub unsafe fn mouse_byte(b: u8) {
 
     // Événement evdev (IRQ-safe).
     crate::input::evdev::push_mouse_event(dx, -dy, MOUSE_BUF[0] & 0x07);
+    // Routage vers le WM (focus/drag/close/dock) — étape 4.
+    crate::wm::mouse_move(MOUSE_X, MOUSE_Y, MOUSE_BUF[0] & 0x07);
 }
 
 /// Imprime un marqueur J7 (redondant avec `console::print`, désormais

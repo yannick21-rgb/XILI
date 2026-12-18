@@ -5,6 +5,13 @@ use crate::mbi;
 use crate::mm::paging;
 
 const FB_VIRT_BASE: u64 = paging::HIGHER_HALF + 0x2000_0000;
+const SPLASH_WIDTH: u32 = 720;
+const SPLASH_HEIGHT: u32 = 265;
+const SPLASH_RGB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../assets/logo/xili-splash.rgb"
+));
+const SPLASH_BG: u32 = 0x0012_1420;
 
 static mut FB_READY: bool = false;
 pub static mut FB_VIRT: u64 = 0;
@@ -73,7 +80,8 @@ unsafe fn init_rgb_noinline(info: mbi::FramebufferInfo) -> bool {
     FB_PITCH = info.pitch;
     FB_BPP = info.bpp;
 
-    fill_gradient();
+    draw_xili_splash();
+    console::print(format_args!("J7.1: logo XILI affiche\n"));
 
     console::print(format_args!("J7.1: framebuffer OK\n"));
     true
@@ -124,6 +132,43 @@ pub unsafe fn fill_gradient() {
             let b = 128u8;
             let color: u32 = (b as u32) | ((g as u32) << 8) | ((r as u32) << 16);
             put_pixel(x, y, color);
+        }
+    }
+}
+
+/// Affiche le splash XILI centré, en conservant le fond sombre de la marque.
+/// L'image est embarquée en RGB 24 bits pour ne dépendre d'aucun décodeur
+/// dans le noyau `no_std`.
+pub unsafe fn draw_xili_splash() {
+    if !FB_READY || SPLASH_RGB.len() != (SPLASH_WIDTH * SPLASH_HEIGHT * 3) as usize {
+        return;
+    }
+
+    fill_color(SPLASH_BG);
+
+    // Ajustement uniforme si l'écran est plus petit que l'image native.
+    let scale_num = core::cmp::min(
+        FB_WIDTH.saturating_mul(1000) / SPLASH_WIDTH,
+        FB_HEIGHT.saturating_mul(1000) / SPLASH_HEIGHT,
+    )
+    .min(1000);
+    if scale_num == 0 {
+        return;
+    }
+    let dst_w = (SPLASH_WIDTH * scale_num / 1000).max(1);
+    let dst_h = (SPLASH_HEIGHT * scale_num / 1000).max(1);
+    let left = (FB_WIDTH - dst_w) / 2;
+    let top = (FB_HEIGHT - dst_h) / 2;
+
+    for dy in 0..dst_h {
+        let sy = dy * SPLASH_HEIGHT / dst_h;
+        for dx in 0..dst_w {
+            let sx = dx * SPLASH_WIDTH / dst_w;
+            let i = ((sy * SPLASH_WIDTH + sx) * 3) as usize;
+            let r = SPLASH_RGB[i] as u32;
+            let g = SPLASH_RGB[i + 1] as u32;
+            let b = SPLASH_RGB[i + 2] as u32;
+            put_pixel(left + dx, top + dy, (r << 16) | (g << 8) | b);
         }
     }
 }

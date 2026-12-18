@@ -1,6 +1,36 @@
 # État actuel du projet XILI
 
-Mis à jour le 2026-12-16 après vérification des tests BusyBox et fork/wait4.
+Mis à jour le 2026-12-18 après la première capture d'une session graphique userland.
+
+## Vérifié le 2026-12-18
+
+- `make test-desktop` : **réussi** sous QEMU/OVMF en 1024×768. Le splash XILI
+  reste visible et `desktop.elf`, exécuté en ring 3, crée six fenêtres de
+  40×40 par `/dev/wm` puis en dessine le contenu (fond + icône 17×17 à
+  (7,19), donc entièrement sous la barre de titre de 18 px). La porte vérifie
+  les six créations, les douze `DRAW_FILL`, les six couleurs d'icône dans la
+  capture `/tmp/xili-desktop-screen.png` et le marqueur final du client.
+  Fenêtres 31×31 : la porte échouait (icône masquée par la barre de titre,
+  `DRAW_FILL` de 40×40 rejeté « région invalide ») — corrigé en 40×40 dans
+  `tools/desktop.s`.
+- C'est une première session graphique de démonstration, pas encore un bureau
+  complet : les surfaces du gestionnaire de fenêtres dépassant une page ne
+  passent pas dans l'allocateur slab actuel. Les icônes sont donc petites et
+  sans libellés visibles; barre, panneau et dock attendent l'allocation
+  multi-page des surfaces et le rendu de texte.
+- `kernel/src/wm.rs` corrige aussi le stride de copie : `pitch` est en octets,
+  tandis que l'index de destination `u32` doit avancer selon la largeur en
+  pixels.
+
+## Vérifié le 2026-12-17
+
+- `make test-musl-cat` : **réussi** avec BusyBox statique musl 1.36.1 fourni
+  par `/tmp/busybox-musl`. `cat /hello.txt` lit le fichier ext2, sans faute
+  de page à `0x658880`; la trace syscall temporaire a été retirée.
+- `make build` passe avec le loader `PT_TLS` et la page TLS de compatibilité.
+- `make test-busybox` avec BusyBox glibc échoue actuellement au retour en
+  userland, avec une faute d'exécution à RIP 0. Ce chemin doit être isolé
+  séparément; le test musl ciblé passe.
 
 ## Résumé
 
@@ -16,6 +46,12 @@ ne sont pas validés.
 
 ## Vérifié le 2026-12-16
 
+- `make test-j7-logo` : **réussi** sous QEMU/OVMF. La capture 1024×768
+  correspond à 100 % au logo complet (emblème + « XILI ») de la variante
+  sombre du PDF. Le splash reste visible sans pointeur par-dessus.
+- L'image est extraite du PDF par `tools/mk-splash.py`, embarquée en RGB 24
+  bits (`assets/logo/xili-splash.rgb`) puis centrée par le framebuffer. En
+  BIOS texte, le framebuffer est absent et le splash est ignoré.
 - `make test-busybox-exit` : **réussi**. `busybox sh -c 'exit 42'` remonte
   bien le code 42 au noyau.
 - `make test-busybox-ls` : **porte non concluante**. La cible affiche
@@ -93,7 +129,7 @@ ne sont pas validés.
 | Userland Linux | Partiel : BusyBox `sh -c`, `exit 42` et lecture de fichier ext2 documentés | `ls` n'a pas de porte fiable; Alpine complète et shell interactif absents/non validés |
 | Réseau | Détection et pilotes/protocoles partiels | test-net ne couvre que la détection; pas de réseau utilisateur complet/TLS |
 | Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent; lecture DMA AHCI (SATA port 0) validée sous QEMU (`make test-ahci`, J6.5) | Permissions, erreurs disque, écriture AHCI, NVMe, matériel réel |
-| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2 validés ; mini-compositeur `/dev/wm` validé en J7.4 | vsync, animations, redimensionnement, Wayland, DRM/KMS ni GPU accéléré |
+| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2, `/dev/wm` et première session userland à six icônes validés sous QEMU | grandes surfaces multi-page, texte, barre/dock interactifs, vsync, animations, Wayland, DRM/KMS et GPU accéléré |
 | Compatibilité Windows | expérimental/inachevé | chargeur PE ≠ Wine; pas de Win32 fonctionnel |
 | Matériel réel | non validé | USB, ACPI complet, audio, Wi-Fi, pilotes et installation |
 
@@ -108,7 +144,8 @@ ne sont pas validés.
    valider le shell interactif et les processus multiples.
 4. Stabiliser mémoire, processus, signaux, fichiers et sockets avant
    d'entamer Wine ou un bureau Wayland.
-5. Continuer J7 avec une API d'entrée utilisateur vérifiée, puis
-   compositeur et gestion des fenêtres. Le test actuel ne garantit que le
-   curseur sous QEMU/OVMF.
+5. Étendre les surfaces du gestionnaire de fenêtres au-delà d'une page,
+   ajouter le rendu de texte, puis connecter les événements clavier/souris
+   à des éléments interactifs du bureau. La capture actuelle valide les
+   icônes et le logo sous QEMU/OVMF, pas encore une session utilisable.
 

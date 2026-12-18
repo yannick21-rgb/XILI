@@ -8,6 +8,7 @@ UEFI_LOG := /tmp/xili-uefi-serial.log
 
 OVMF_CODE := /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS := /usr/share/OVMF/OVMF_VARS_4M.fd
+MUSL_BUSYBOX ?= /tmp/busybox-musl
 
 # Le noyau est un binaire freestanding : pas de crt, pas de libc,
 # pas de PIE, et un script de link dédié.
@@ -32,7 +33,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-j7-logo test-wm test-net test-storage test-ahci test-busybox clean
+.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-j7-logo test-wm test-desktop test-net test-storage test-ahci test-busybox test-musl-cat clean
 
 all: iso
 
@@ -253,6 +254,10 @@ test-j7-logo: iso-uefi
 test-wm:
 	@python3 tools/test-wm.py
 
+# Première session graphique pilotée par un programme userland, capture comprise.
+test-desktop:
+	@python3 tools/test-desktop.py
+
 # TODO 1 : retour de main libc + ls (struct stat / chemin exit).
 # build avec busybox ls -la puis vérifie la sortie et le code de sortie.
 test-busybox-ls:
@@ -330,6 +335,23 @@ test-alpine:
 	  -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > /tmp/xili-alpine-cat.log 2>&1 || true
 	@python3 tools/check-alpine.py /tmp/xili-alpine-cat.log cat
 	@echo "TEST OK — Alpine BusyBox (cat /hello.txt sur ext2)"
+
+# Reproduit le défaut musl avec le binaire static fourni séparément dans /tmp.
+# Surcharger MUSL_BUSYBOX pour tester une autre construction.
+test-musl-cat:
+	@test -x "$(MUSL_BUSYBOX)" || (echo "Binaire musl absent : $(MUSL_BUSYBOX)"; exit 1)
+	@mkdir -p /tmp/xili-musl-src /tmp/xili-musl-iso/boot/grub
+	@cp "$(MUSL_BUSYBOX)" /tmp/xili-musl-src/busybox
+	@python3 tools/mk-initrd.py /tmp/xili-musl-initrd.cpio /tmp/xili-musl-src/busybox >/dev/null
+	@if [ ! -f /tmp/xili-disk.img ]; then dd if=/dev/zero of=/tmp/xili-disk.img bs=1M count=16 2>/dev/null && mkfs.ext2 -q /tmp/xili-disk.img && echo "hello from ext2 disk" > /tmp/hello.txt && echo "write /tmp/hello.txt hello.txt" | debugfs -w /tmp/xili-disk.img 2>/dev/null; fi
+	@XILI_INITRD=/tmp/xili-musl-initrd.cpio XILI_BUSYBOX_CMD=cat RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke >/dev/null 2>&1
+	@cp $(KERNEL) /tmp/xili-musl-iso/boot/kernel
+	@cp boot/grub.cfg /tmp/xili-musl-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o /tmp/xili-musl.iso /tmp/xili-musl-iso >/dev/null
+	@timeout 30 qemu-system-x86_64 -cdrom /tmp/xili-musl.iso -m 512M -nographic -no-reboot -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > /tmp/xili-musl-cat.log 2>&1 || true
+	@python3 tools/check-alpine.py /tmp/xili-musl-cat.log cat
+	@! grep -q "#PF Page Fault\|TR nr=" /tmp/xili-musl-cat.log
+	@echo "TEST OK — BusyBox musl cat /hello.txt (TLS fallback 0x658000)"
 
 clean:
 	cargo clean

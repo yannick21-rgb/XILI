@@ -1635,6 +1635,31 @@ fn char_wm_write(
             0x05 => {
                 crate::console::print(format_args!("wm: /dev/wm QUIT\n"));
             }
+            0x06 => {
+                // 1 op + 8 id + 8 x + 8 y + 4 color + texte (NUL-terminé)
+                if count < 29 {
+                    return 0;
+                }
+                let id = core::ptr::read_unaligned(buf.add(1) as *const u64) as i32;
+                let x = core::ptr::read_unaligned(buf.add(9) as *const u64) as i32;
+                let y = core::ptr::read_unaligned(buf.add(17) as *const u64) as i32;
+                let color = core::ptr::read_unaligned(buf.add(25) as *const u32);
+                let raw = core::slice::from_raw_parts(buf.add(29), count - 29);
+                let text = match raw.iter().position(|&b| b == 0) {
+                    Some(pos) => &raw[..pos],
+                    None => raw,
+                };
+                crate::wm::draw_text(id, x, y, text, color);
+            }
+            0x07 => {
+                // 1 op + 8 id : détruit une fenêtre (fermeture / soak)
+                if count < 9 {
+                    return 0;
+                }
+                let id = core::ptr::read_unaligned(buf.add(1) as *const u64) as i32;
+                crate::wm::destroy_window(id);
+                crate::wm::paint();
+            }
             _ => {
                 crate::console::print(format_args!("wm: /dev/wm commande inconnue 0x{:02x}\n", op));
             }

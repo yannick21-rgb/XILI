@@ -77,6 +77,12 @@ const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 const PT_PHDR: u32 = 6;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
+
+// Adresse de compatibilité rencontrée dans BusyBox statique musl 1.36.1 :
+// son CRT efface un petit bloc TLS à 0x658880, sans PT_TLS ni PT_LOAD qui le
+// couvrent. On réserve la page 4 Kio qui contient ce bloc.
+const MUSL_STATIC_TLS_FALLBACK: u64 = 0x0000_0000_0065_8000;
 
 const PF_X: u32 = 1;
 
@@ -103,6 +109,8 @@ pub struct ElfInfo {
     /// Adresse virtuelle de l'interpréteur (ld-musl), 0 si absent.
     /// Adresse virtuelle du premier segment LOAD (base de l'image).
     pub load_base: u64,
+    /// Fin des segments LOAD (alignée page) : base du brk/heap.
+    pub brk_base: u64,
     /// Nom de l'interpréteur (chemin NUL-terminé dans le fichier).
     pub interp_name: [u8; 128],
     pub interp_name_len: usize,
@@ -126,6 +134,46 @@ unsafe fn parse_phdr(data: &[u8], off: usize) -> Option<Elf64Phdr> {
     // Lecture via read_unaligned : le champ de header n'est pas garanti
     // aligne (ELF n'impose que l'alignement du segment, pas des headers).
     Some(core::ptr::read_unaligned(data.as_ptr().add(off) as *const Elf64Phdr))
+}
+
+/// Rend une plage en écriture accessible en ring 3, en allouant et en
+/// initialisant à zéro les pages manquantes.
+unsafe fn ensure_user_writable_range(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = match start.checked_add(len) {
+        Some(end) => end,
+        None => return false,
+    };
+    let mut page = start & !0xFFF;
+    let page_end = match end.checked_add(0xFFF) {
+        Some(value) => value & !0xFFF,
+        None => return false,
+    };
+    while page < page_end {
+        if !crate::mm::paging::user_accessible(page, true) {
+            let phys = match crate::mm::phys::alloc_page() {
+                Some(p) => p as u64,
+                None => return false,
+            };
+            core::ptr::write_bytes(
+                (phys + crate::mm::paging::HIGHER_HALF) as *mut u8,
+                0,
+                PAGE_SIZE,
+            );
+            crate::mm::paging::map_page(
+                page,
+                phys,
+                crate::mm::paging::PRESENT
+                    | crate::mm::paging::WRITABLE
+                    | crate::mm::paging::USER
+                    | crate::mm::paging::NOEXEC,
+            );
+        }
+        page += PAGE_SIZE as u64;
+    }
+    true
 }
 
 /* ------------------------------------------------------------
@@ -297,6 +345,8 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
         }
     }
 
+    let mut data_end: u64 = 0;
+
     // Deuxième passage : charger les segments LOAD.
     for i in 0..phnum as usize {
         let off = phoff + i * size_of::<Elf64Phdr>();
@@ -304,7 +354,9 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
 
         // W8 : congruence p_vaddr ≡ p_offset (mod page) — invariant ELF
         // pour les segments LOAD; un desync = header corrompu.
-        if (phdr.p_vaddr as usize) % PAGE_SIZE != (phdr.p_offset as usize) % PAGE_SIZE {
+        if phdr.p_type == PT_LOAD
+            && (phdr.p_vaddr as usize) % PAGE_SIZE != (phdr.p_offset as usize) % PAGE_SIZE
+        {
             return None;
         }
 
@@ -327,6 +379,7 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
                 {
                     return None;
                 }
+                data_end = core::cmp::max(data_end, seg_vaddr + memsz as u64);
                 let page_base = seg_vaddr & !((PAGE_SIZE as u64) - 1);
                 let page_offset_in_seg = (seg_vaddr - page_base) as usize;
                 let total_size = memsz.checked_add(page_offset_in_seg)?;
@@ -368,15 +421,67 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
         }
     }
 
+    // Traiter PT_TLS après tous les PT_LOAD, quel que soit l'ordre des
+    // en-têtes de programme. En ELF standard, TLS est souvent déjà dans un
+    // LOAD ; cette passe couvre aussi les images qui l'omettent du LOAD.
+    for i in 0..phnum as usize {
+        let phdr = parse_phdr(data, phoff + i * size_of::<Elf64Phdr>())?;
+        if phdr.p_type != PT_TLS {
+            continue;
+        }
+        let filesz = phdr.p_filesz;
+        let memsz = phdr.p_memsz;
+        let offset = usize::try_from(phdr.p_offset).ok()?;
+        if filesz > memsz
+            || offset.checked_add(usize::try_from(filesz).ok()?).map_or(true, |end| end > data.len())
+        {
+            return None;
+        }
+        let tls_vaddr = if is_dyn { load_base.checked_add(phdr.p_vaddr)? } else { phdr.p_vaddr };
+        let tls_end = tls_vaddr.checked_add(memsz)?;
+        data_end = core::cmp::max(data_end, tls_end);
+        if !ensure_user_writable_range(tls_vaddr, memsz) {
+            return None;
+        }
+        if filesz != 0 {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr().add(offset),
+                tls_vaddr as *mut u8,
+                filesz as usize,
+            );
+        }
+        if memsz > filesz {
+            core::ptr::write_bytes(
+                (tls_vaddr + filesz) as *mut u8,
+                0,
+                (memsz - filesz) as usize,
+            );
+        }
+    }
+
+    // Certains BusyBox statiques musl référencent `__libc_tls` à 0x658880
+    // sans décrire cette plage dans PT_LOAD. Réserver cette page de
+    // compatibilité ; si un LOAD la couvre déjà, la conserver telle quelle.
+    if !ensure_user_writable_range(MUSL_STATIC_TLS_FALLBACK, PAGE_SIZE as u64) {
+        return None;
+    }
+
     if is_dyn {
         apply_relocations(data, load_base);
     }
+
+    let brk_base = if data_end == 0 {
+        0x6000_0000
+    } else {
+        (data_end + 0xFFF) & !0xFFF
+    };
 
     Some(ElfInfo {
         entry: if is_dyn { load_base + ehdr.e_entry } else { ehdr.e_entry },
         phdr_vaddr,
         phnum,
         load_base,
+        brk_base,
         interp_name,
         interp_name_len,
     })
@@ -411,7 +516,21 @@ pub unsafe fn build_stack_with_args(
     let mut argv: [u64; ARG_MAX] = [0; ARG_MAX];
     let envc: usize = 0;
     let mut auxv: [AuxvEntry; 16] = [AuxvEntry { a_type: 0, a_val: 0 }; 16];
-    let aux_count: usize = 7; // + AT_RANDOM
+    // Auxv complet (glibc/musl lisent AT_HWCAP/CLKTCK/UID/GID/SECURE,
+    // AT_EXECFN/AT_PLATFORM) : les entrées manquantes faisaient échouer
+    // le chemin de sortie de la libc (crash #PF après write()).
+    const AT_HWCAP: u64 = 16;
+    const AT_CLKTCK: u64 = 17;
+    const AT_UID: u64 = 11;
+    const AT_EUID: u64 = 12;
+    const AT_GID: u64 = 13;
+    const AT_EGID: u64 = 14;
+    const AT_PLATFORM: u64 = 15;
+    const AT_SECURE: u64 = 23;
+    const AT_EXECFN: u64 = 31;
+    const PLATFORM: &[u8] = b"x86_64\0";
+
+    let aux_count: usize = 16; // 7 de base + AT_PLATFORM/AT_EXECFN + numeriques
 
     auxv[0] = AuxvEntry { a_type: AT_PHDR, a_val: elf.phdr_vaddr };
     auxv[1] = AuxvEntry { a_type: AT_PHENT, a_val: size_of::<Elf64Phdr>() as u64 };
@@ -419,11 +538,25 @@ pub unsafe fn build_stack_with_args(
     auxv[3] = AuxvEntry { a_type: AT_BASE, a_val: interp_base };
     auxv[4] = AuxvEntry { a_type: AT_PAGESZ, a_val: PAGE_SIZE as u64 };
     auxv[5] = AuxvEntry { a_type: AT_ENTRY, a_val: elf.entry };
-    let strings_size: usize = args[..argc].iter().map(|arg| arg.len() + 1).sum();
+
+    let argv_strings_size: usize = args[..argc].iter().map(|arg| arg.len() + 1).sum();
+    let strings_size: usize = argv_strings_size + PLATFORM.len();
     let args_size = 8 + (argc + 1) * 8 + (envc + 1) * 8 + (aux_count + 1) * 16;
     let stack_top = (stack_base_vaddr - args_size as u64 - strings_size as u64 - 16) & !0xF;
     let random_addr = stack_top + args_size as u64 + strings_size as u64;
+    let argv0_addr = stack_top + args_size as u64;
+    let platform_addr = stack_top + args_size as u64 + argv_strings_size as u64;
+
     auxv[6] = AuxvEntry { a_type: AT_RANDOM, a_val: random_addr };
+    auxv[7] = AuxvEntry { a_type: AT_HWCAP, a_val: 0 };
+    auxv[8] = AuxvEntry { a_type: AT_CLKTCK, a_val: 100 };
+    auxv[9] = AuxvEntry { a_type: AT_UID, a_val: 0 };
+    auxv[10] = AuxvEntry { a_type: AT_EUID, a_val: 0 };
+    auxv[11] = AuxvEntry { a_type: AT_GID, a_val: 0 };
+    auxv[12] = AuxvEntry { a_type: AT_EGID, a_val: 0 };
+    auxv[13] = AuxvEntry { a_type: AT_SECURE, a_val: 0 };
+    auxv[14] = AuxvEntry { a_type: AT_PLATFORM, a_val: platform_addr };
+    auxv[15] = AuxvEntry { a_type: AT_EXECFN, a_val: argv0_addr };
 
     // 1) En-tête de la pile (depuis le haut vers le bas) :
     //    [stack_top]            argc
@@ -462,6 +595,8 @@ pub unsafe fn build_stack_with_args(
         *dst.add(arg.len()) = 0;
         string_addr += (arg.len() + 1) as u64;
     }
+    // Chaîne AT_PLATFORM juste après les argv (string_addr == platform_addr).
+    core::ptr::copy_nonoverlapping(PLATFORM.as_ptr(), string_addr as *mut u8, PLATFORM.len());
     let (ticks_low, ticks_high): (u32, u32);
     core::arch::asm!("rdtsc", out("eax") ticks_low, out("edx") ticks_high, options(nomem, nostack, preserves_flags));
     let seed = ((ticks_high as u64) << 32) | ticks_low as u64;

@@ -440,22 +440,55 @@ pub unsafe fn load_elf(data: &[u8]) -> Option<ElfInfo> {
         let tls_vaddr = if is_dyn { load_base.checked_add(phdr.p_vaddr)? } else { phdr.p_vaddr };
         let tls_end = tls_vaddr.checked_add(memsz)?;
         data_end = core::cmp::max(data_end, tls_end);
-        if !ensure_user_writable_range(tls_vaddr, memsz) {
-            return None;
+        // Le TLS est déjà couvert par un PT_LOAD (cas standard) : le
+        // chargeur a copié le fichier et zéroé la memsz. Réappliquer le
+        // TLS risque d'écraser des données chargées (et d'écrire dans un
+        // espace d'adressage qui n'est pas celui du programme) : on ne
+        // le fait que si aucun LOAD ne couvre la plage.
+        let mut covered = false;
+        for j in 0..phnum as usize {
+            let ph = match parse_phdr(data, phoff + j * size_of::<Elf64Phdr>()) {
+                Some(ph) => ph,
+                None => return None,
+            };
+            if ph.p_type != PT_LOAD {
+                continue;
+            }
+            let start = if is_dyn {
+                match load_base.checked_add(ph.p_vaddr) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                ph.p_vaddr
+            };
+            let end = match start.checked_add(ph.p_memsz) {
+                Some(e) => e,
+                None => continue,
+            };
+            if tls_vaddr >= start && tls_end <= end {
+                covered = true;
+                break;
+            }
         }
-        if filesz != 0 {
-            core::ptr::copy_nonoverlapping(
-                data.as_ptr().add(offset),
-                tls_vaddr as *mut u8,
-                filesz as usize,
-            );
-        }
-        if memsz > filesz {
-            core::ptr::write_bytes(
-                (tls_vaddr + filesz) as *mut u8,
-                0,
-                (memsz - filesz) as usize,
-            );
+        if !covered {
+            if !ensure_user_writable_range(tls_vaddr, memsz) {
+                return None;
+            }
+            if filesz != 0 {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(offset),
+                    tls_vaddr as *mut u8,
+                    filesz as usize,
+                );
+            }
+            if memsz > filesz {
+                core::ptr::write_bytes(
+                    (tls_vaddr + filesz) as *mut u8,
+                    0,
+                    (memsz - filesz) as usize,
+                );
+            }
         }
     }
 

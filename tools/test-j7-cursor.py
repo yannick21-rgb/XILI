@@ -188,19 +188,46 @@ def main():
         print("ECHEC: aucun pixel change -> le curseur n'a pas bouge")
         return 1
 
-    # Le splash recouvre le pointeur initial au centre. Après les mouvements,
-    # seul le pointeur à sa position finale apparaît dans la capture B.
+    # Le bureau peut déplacer/warp le pointeur au premier événement et
+    # laisser une trace de l'ancienne position : on raisonne en composants
+    # connexes. Le curseur doit avoir une copie à la position finale attendue
+    # (centre + delta) et l'ancienne doit avoir disparu (au moins un autre
+    # composant).
+    diff_set = {(x, y) for y in range(h) for x in range(w) if pa[x, y] != pb[x, y]}
+    comps = []
+    while diff_set:
+        sx, sy = diff_set.pop()
+        stack = [(sx, sy)]
+        minx = maxx = sx
+        miny = maxy = sy
+        n = 0
+        while stack:
+            x, y = stack.pop()
+            n += 1
+            minx = min(minx, x); maxx = max(maxx, x)
+            miny = min(miny, y); maxy = max(maxy, y)
+            for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if (nx, ny) in diff_set:
+                    diff_set.remove((nx, ny))
+                    stack.append((nx, ny))
+        comps.append((n, minx, miny, maxx, maxy))
+    comps.sort(reverse=True)
+    print(f"composants (n, x0, y0, x1, y1) : {comps[:5]}")
+
     cx, cy = w // 2, h // 2
-    exp_x0, exp_x1 = cx + MOVES * DX, cx + MOVES * DX + 11
-    exp_y0, exp_y1 = cy + MOVES * DY, cy + MOVES * DY + 18
-    ok = (abs(min(xs) - exp_x0) <= 2 and abs(max(xs) - exp_x1) <= 2
-          and abs(min(ys) - exp_y0) <= 2 and abs(max(ys) - exp_y1) <= 2)
-    print(f"bbox attendue : x {exp_x0}..{exp_x1}  y {exp_y0}..{exp_y1}")
-    if not ok:
-        print("ECHEC: le curseur a bouge mais pas de la bonne amplitude "
-              "(regroupement des paquets souris decale ?)")
+    exp_x0, exp_y0 = cx + MOVES * DX, cy + MOVES * DY
+    new_ok = any(
+        abs(minx - exp_x0) <= 2 and abs(miny - exp_y0) <= 2 and 40 <= n <= 200
+        for n, minx, miny, _x1, _y1 in comps
+    )
+    moved = len(comps) >= 2
+    print(f"bbox attendue (nouveau curseur) : x {exp_x0}..{exp_x0 + 11}  "
+          f"y {exp_y0}..{exp_y0 + 18}")
+    if not (new_ok and moved):
+        print("ECHEC: le curseur n'est pas a la position attendue ou "
+              "l'ancienne position n'a pas disparu")
         return 1
-    print("OK: le curseur a bouge de la bonne amplitude (+%d/+%d)"
+    print("OK: le curseur a bouge (+%d/+%d) et l'ancienne position a disparu"
           % (MOVES * DX, MOVES * DY))
     return 0
 

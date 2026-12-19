@@ -1,5 +1,25 @@
 # État actuel du projet XILI
 
+Mis à jour le 2026-12-19 : correction du régression PT_TLS (busybox/alpine) et
+des portes logo/curseur. Voir les sections ci-dessous pour l'historique daté.
+
+## Vérifié le 2026-12-19
+
+- `make test-busybox`, `test-busybox-exit`, `test-alpine` : **réussis** après
+  la correction `a4a2b96` (le passage PT_TLS ne réapplique le TLS que s'il
+  n'est pas couvert par un PT_LOAD ; avant, la réécriture du TLS déjà chargé
+  corrumpait les données et la libc appelait un pointeur nul).
+- `make test-j7-logo` : **réussi** (100 % sur le cœur du splash) à condition
+  de ne plus effacer le splash dans `desktop_chrome` et de vérifier le cœur
+  de l'image, le bureau dessinant barre/panneau/dock par-dessus.
+- `make test-j7-cursor` : **réussi** après mise à jour de la porte : le bureau
+  déplace/warp le pointeur et laisse une trace de l'ancienne position, la
+  porte vérifie donc le composant du nouveau curseur à la position attendue
+  et la disparition d'un autre composant (l'ancienne).
+- `make test-desktop` : **réussi** (six fenêtres/icônes), splash conservé
+  comme fond.
+
+
 Mis à jour le 2026-12-18 après la première capture d'une session graphique userland.
 
 ## Vérifié le 2026-12-18

@@ -55,7 +55,6 @@ struct Window {
     z: u32,         // ordre de frappe (plus le z est grand, plus haut)
     created: bool,
 }
-
 /// Liste ordonnée des fenêtres (par z-order croissant). Toujours triée
 /// après un changement de z (pour éviter un `sort` coûteux chaque frame).
 static mut WM_WINDOWS: [Option<Window>; MAX_WINDOWS] = [const { None }; MAX_WINDOWS];
@@ -70,13 +69,6 @@ static mut DRAG_OX: i32 = 0;
 static mut DRAG_OY: i32 = 0;
 static mut DRAG_LX: i32 = 0;
 static mut DRAG_LY: i32 = 0;
-
-/// Couleur du curseur logiciel (blanc semi-transparent sur un fond).
-const WM_CURSOR_COLOR: u32 = 0x00FFFFFF;
-
-/// Largeur/taille du curseur logiciel.
-const WM_CURSOR_W: usize = 12;
-const WM_CURSOR_H: usize = 19;
 
 // ---------------- Allocation des surfaces ----------------
 /// Taille d'une page (identique au physical allocator).
@@ -213,10 +205,11 @@ pub unsafe fn create_window(
     // La fenêtre entre dans la hiérarchie
     WM_HAS_PAINTED = false;
 
+    let window_count = WM_COUNT;
     console::print(format_args!(
         "wm: fenêtre '{}' id={} x={} y={} {}x{} z={}\n",
         core::str::from_utf8(title).unwrap_or("?"),
-        id, x, y, w, h, WM_COUNT
+        id, x, y, w, h, window_count
     ));
 
     id as i32
@@ -296,21 +289,6 @@ pub unsafe fn focus_window(id: i32) -> bool {
         console::print(format_args!("wm: fenêtre id={} inconnue (focus)\n", id));
         false
     }
-}
-
-/// Retourne vrai si `id` est la fenêtre active.
-pub unsafe fn is_focused(id: i32) -> bool {
-    WM_FOCUSED == id
-}
-
-/// Règle la fenêtre active (pour le clavier).
-pub unsafe fn set_focus(id: i32) {
-    WM_FOCUSED = id;
-}
-
-/// Class l'identifiant de la fenêtre active, ou -1 si aucune.
-pub unsafe fn focused_id() -> i32 {
-    WM_FOCUSED
 }
 
 /// Dessine du texte dans la surface d'une fenêtre (via /dev/wm op 0x06).
@@ -636,7 +614,7 @@ unsafe fn desktop_chrome() {
             *fb_virt.add((y as usize) * sw as usize + x as usize) = c;
         }
     };
-    let fill = |x0: i32, y0: i32, w: i32, h: i32, c: u32| unsafe {
+    let fill = |x0: i32, y0: i32, w: i32, h: i32, c: u32| {
         for yy in y0..(y0 + h) {
             for xx in x0..(x0 + w) {
                 put(xx, yy, c);
@@ -644,8 +622,8 @@ unsafe fn desktop_chrome() {
         }
     };
 
-    // Fond
-    fill(0, 0, sw, sh, 0x00101820);
+    // Le fond est le splash XILI dessiné au démarrage : on ne l'efface
+    // pas, les barres/panneau/dock se dessinent par-dessus.
     // Barre supérieure
     fill(0, 0, sw, 24, 0x00204060);
     draw_text_fb(8, 6, "XILI", 0xFFFFFFFF);
@@ -704,7 +682,7 @@ pub unsafe fn paint() {
         let slice = unsafe { core::slice::from_raw_parts(win.surface, (win.w * win.h) as usize) };
         let screen_w = fb::width() as usize;
         let screen_h = fb::height() as usize;
-        let fb_virt = (fb::base_virt() as *mut u32);
+        let fb_virt = fb::base_virt() as *mut u32;
         let x = win.x as usize;
         let y = win.y as usize;
         if x >= screen_w || y >= screen_h {
@@ -766,20 +744,6 @@ pub unsafe fn paint() {
     }
 
     WM_HAS_PAINTED = false;
-}
-
-/// Alias pour compatibilité : `paint()` appelle `paint_now()`.
-pub unsafe fn paint_now() {
-    if !WM_HAS_PAINTED {
-        paint();
-    }
-}
-
-/// Alias retournant le nombre de fenêtres dessinées.
-pub unsafe fn paint_y() -> usize {
-    let n = WM_COUNT;
-    paint_now();
-    n
 }
 
 // ---------------- Événements entrant ----------------
@@ -862,8 +826,8 @@ pub unsafe fn mouse_move(x: i32, y: i32, buttons: u8) -> bool {
             i += 1;
         }
         if let Some(idx) = hit {
-            let (id, wx, wy, ww, wh) = match WM_WINDOWS[idx] {
-                Some(ref win) => (win.id as i32, win.x, win.y, win.w, win.h),
+            let (id, wx, wy, ww) = match WM_WINDOWS[idx] {
+                Some(ref win) => (win.id as i32, win.x, win.y, win.w),
                 None => { evdev::push_mouse_event(0, 0, buttons); return true; }
             };
             let cxx = wx + ww - 20;
@@ -895,22 +859,4 @@ pub unsafe fn mouse_move(x: i32, y: i32, buttons: u8) -> bool {
         evdev::push_mouse_event(0, 0, 0);
         true
     }
-}
-
-/// Événement clavier (scancode, pressé/relâché). Routé vers la fenêtre
-/// active.
-pub unsafe fn key_event(scancode: u8, pressed: bool) -> bool {
-    if WM_FOCUSED < 0 {
-        return false;
-    }
-    // Envoyer un événement clavier via evdev (routeur vers l'application)
-    evdev::push_key_event(scancode, pressed, false);
-    true
-}
-
-// ---------------- Aide ----------------
-
-/// Prévisualisation texte d'une fenêtre.
-pub unsafe fn window_desc(win: &Window) -> i32 {
-    win.id as i32
 }

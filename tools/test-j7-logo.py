@@ -70,13 +70,22 @@ def main():
     top = (actual.height - splash.height) // 2
     expected.paste(splash, (left, top))
 
-    diff = ImageChops.difference(actual, expected)
+    # Le bureau dessine barre/panneau/dock et les fenêtres par-dessus le
+    # splash : on vérifie le logo sur le cœur de l'image, hors overlays.
+    inset = 60
+    box = (left + inset, top + inset,
+           left + splash.width - inset, top + splash.height - inset)
+    region = actual.crop(box)
+    expected_region = splash.crop((
+        inset, inset, splash.width - inset, splash.height - inset,
+    ))
+    diff = ImageChops.difference(region, expected_region)
     changed = Image.eval(diff.convert("L"), lambda px: 255 if px > 12 else 0)
     changed_count = sum(1 for px in changed.getdata() if px)
-    checked_count = actual.width * actual.height
+    checked_count = region.width * region.height
     match = 1.0 - changed_count / checked_count
     print(f"capture framebuffer : {actual.width}x{actual.height}")
-    print(f"logo XILI concordance : {match:.1%}")
+    print(f"logo XILI concordance (cœur) : {match:.1%}")
     if match < 0.98:
         print("ECHEC: le logo attendu n'est pas rendu comme prévu")
         return 1

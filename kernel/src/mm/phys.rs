@@ -229,6 +229,7 @@ pub fn alloc_page() -> Option<usize> {
         None
     }
 }
+#[cfg(feature = "ahci-driver")]
 pub fn alloc_page_low() -> Option<usize> {
     // Allouer une page physique sous 1 Gio (identity-mapped).
     const LOW_LIMIT: usize = (1024 * 1024 * 1024) / PAGE_SIZE;

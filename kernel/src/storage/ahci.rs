@@ -8,23 +8,18 @@ const AHCI_PI: usize = 0x0C;
 const AHCI_VS: usize = 0x10;
 
 const GHC_AE: u32 = 1 << 31;
-const GHC_HR: u32 = 1 << 0;
 
 const PORT_BASE: usize = 0x100;
-const PORT_STRIDE: usize = 0x80;
 const PORT_CLB: usize = 0x00;
 const PORT_CLBU: usize = 0x04;
 const PORT_FB: usize = 0x08;
 const PORT_FBU: usize = 0x0C;
 const PORT_IS: usize = 0x10;
-const PORT_IE: usize = 0x14;
 const PORT_CMD: usize = 0x18;
 const PORT_TFD: usize = 0x20;
 const PORT_SIG: usize = 0x24;
 const PORT_SSTS: usize = 0x28;
-const PORT_SCTL: usize = 0x2C;
 const PORT_SERR: usize = 0x30;
-const PORT_SACT: usize = 0x34;
 const PORT_CI: usize = 0x38;
 
 const PORT_CMD_ST: u32 = 1 << 0;
@@ -169,7 +164,6 @@ pub unsafe fn init() -> bool {
     AHCI_READY = true;
     true
 }
-
 unsafe fn alloc_page_low() -> u64 {
     // Le HBA fait du DMA avec des adresses physiques ; le CPU relit ces
     // buffers via leur adresse identity-mappée. Au-dessus de 1 Gio cette
@@ -318,8 +312,4 @@ pub unsafe fn read_sector(lba: u64, buf: &mut [u8; 512]) -> bool {
     core::ptr::copy_nonoverlapping(DATA_BUF as *const u8, buf.as_mut_ptr(), 512);
 
     true
-}
-
-pub fn is_ready() -> bool {
-    unsafe { AHCI_READY }
 }

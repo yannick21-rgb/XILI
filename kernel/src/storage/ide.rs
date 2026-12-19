@@ -38,7 +38,6 @@ pub unsafe fn init() -> bool {
     crate::console::print(format_args!("ide: init OK\\n"));
     true
 }
-
 pub unsafe fn read_sector(lba: u32, buf: &mut [u8; 512]) -> bool {
     // Attendre BSY=0
     for _ in 0..100000u32 {
@@ -137,9 +136,5 @@ pub unsafe fn write_sector(lba: u32, buf: &[u8; 512]) -> bool {
         return false;
     }
 
-    true
-}
-
-pub fn is_ready() -> bool {
     true
 }

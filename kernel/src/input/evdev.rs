@@ -23,17 +23,6 @@ use crate::input::{EvdevEvent, EvdevReader};
 pub enum DeviceType {
     Keyboard,
     Mouse,
-    Touchpad,
-}
-
-impl DeviceType {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DeviceType::Keyboard => "keyboard",
-            DeviceType::Mouse => "mouse",
-            DeviceType::Touchpad => "touchpad",
-        }
-    }
 }
 
 /// Information complète d'un périphérique evdev.
@@ -81,7 +70,7 @@ pub fn evdev_read(name: &[u8], buf: &mut [EvdevEvent]) -> usize {
     0
 }
 
-/// Nombre total d'événements dans tous les périphériques.
+/// Nombre total d'événements en attente, utilisé par l'ioctl du window manager.
 pub fn evdev_pending() -> usize {
     unsafe {
         let mut total = 0;
@@ -215,37 +204,6 @@ pub enum KeyCode {
     KpPeriod,
     F11,
     F12,
-}
-
-impl KeyCode {
-    /// Code `KEY_*` de l'ABI Linux evdev.
-    pub const fn linux_code(self) -> u16 {
-        match self {
-            Self::Escape => 1, Self::Key1 => 2, Self::Key2 => 3, Self::Key3 => 4,
-            Self::Key4 => 5, Self::Key5 => 6, Self::Key6 => 7, Self::Key7 => 8,
-            Self::Key8 => 9, Self::Key9 => 10, Self::Key0 => 11, Self::Minus => 12,
-            Self::Equal => 13, Self::Backspace => 14, Self::Tab => 15, Self::Q => 16,
-            Self::W => 17, Self::E => 18, Self::R => 19, Self::T => 20, Self::Y => 21,
-            Self::U => 22, Self::I => 23, Self::O => 24, Self::P => 25,
-            Self::BracketLeft => 26, Self::BracketRight => 27, Self::Enter => 28,
-            Self::LeftControl => 29, Self::KeyA => 30, Self::KeyS => 31,
-            Self::KeyD => 32, Self::KeyF => 33, Self::KeyG => 34, Self::KeyH => 35,
-            Self::KeyJ => 36, Self::KeyK => 37, Self::KeyL => 38, Self::Semicolon => 39,
-            Self::Quote => 40, Self::Grave => 41, Self::LeftShift => 42,
-            Self::Backslash => 43, Self::KeyZ => 44, Self::KeyX => 45, Self::KeyC => 46,
-            Self::KeyV => 47, Self::KeyB => 48, Self::KeyN => 49, Self::KeyM => 50,
-            Self::Comma => 51, Self::Period => 52, Self::Slash => 53,
-            Self::RightShift => 54, Self::Multiply => 55, Self::LeftAlt => 56,
-            Self::Space => 57, Self::CapsLock => 58, Self::F1 => 59, Self::F2 => 60,
-            Self::F3 => 61, Self::F4 => 62, Self::F5 => 63, Self::F6 => 64,
-            Self::F7 => 65, Self::F8 => 66, Self::F9 => 67, Self::F10 => 68,
-            Self::NumLock => 69, Self::ScrollLock => 70, Self::Kp7 => 71, Self::Kp8 => 72,
-            Self::Kp9 => 73, Self::KpMinus => 74, Self::Kp4 => 75, Self::Kp5 => 76,
-            Self::Kp6 => 77, Self::KpPlus => 78, Self::Kp1 => 79, Self::Kp2 => 80,
-            Self::Kp3 => 81, Self::Kp0 => 82, Self::KpPeriod => 83,
-            Self::F11 => 87, Self::F12 => 88, Self::Unknown => 0,
-        }
-    }
 }
 
 // Table de correspondance PS/2 scancode set 1 -> KeyCode

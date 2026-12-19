@@ -7,18 +7,27 @@
 use self::evdev::KeyCode;
 
 /// Événement evdev brut (prototype, J7-B3).
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub enum EvdevEvent {
     Key {
         /// Code de clé (traduit PS/2 → clé).
+        #[allow(dead_code)] // Donnée consommée par le processus utilisateur via read(/dev/input/event*).
         code: KeyCode,
+        #[allow(dead_code)]
         pressed: bool,
+        #[allow(dead_code)]
         repeated: bool,
     },
-    Mouse { dx: i32, dy: i32, buttons: u8 },
-    Touchpad { x: u32, y: u32 },
+    Mouse {
+        #[allow(dead_code)] // Données consommées par le processus utilisateur via read(/dev/input/event*).
+        dx: i32,
+        #[allow(dead_code)]
+        dy: i32,
+        #[allow(dead_code)]
+        buttons: u8,
+    },
 }
-
 pub mod evdev;
 
 /// Lecteur d'événements evdev (file d'attente circulaire).
@@ -62,36 +71,7 @@ impl EvdevReader {
         Some(evt)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
     pub fn len(&self) -> usize {
         self.count
-    }
-}
-
-/// Périphérique evdev (prototype).
-pub struct EvdevDevice {
-    reader: EvdevReader,
-    name: [u8; 32],
-}
-
-impl EvdevDevice {
-    pub fn new() -> Self {
-        let mut name = [0; 32];
-        name[..b"evdev-mouse".len()].copy_from_slice(b"evdev-mouse");
-        EvdevDevice {
-            reader: EvdevReader::new(),
-            name,
-        }
-    }
-
-    pub fn reader(&mut self) -> &mut EvdevReader {
-        &mut self.reader
-    }
-
-    pub fn name(&self) -> &[u8] {
-        &self.name
     }
 }

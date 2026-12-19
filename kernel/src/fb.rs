@@ -102,11 +102,6 @@ pub unsafe fn base_virt() -> u64 {
     FB_VIRT
 }
 
-/// Ligne de pixels dans le framebuffer (contenu par ligne, en octets).
-pub unsafe fn pitch() -> u32 {
-    FB_PITCH
-}
-
 // read_pixel removed (unused)
 
 pub unsafe fn put_pixel(x: u32, y: u32, color: u32) {
@@ -119,21 +114,6 @@ pub unsafe fn put_pixel(x: u32, y: u32, color: u32) {
     let offset = (y as u64) * (FB_PITCH as u64) + (x as u64) * 4;
     let ptr = (FB_VIRT + offset) as *mut u32;
     core::ptr::write_volatile(ptr, color);
-}
-
-pub unsafe fn fill_gradient() {
-    if !FB_READY {
-        return;
-    }
-    for y in 0..FB_HEIGHT {
-        for x in 0..FB_WIDTH {
-            let r = (x * 255 / FB_WIDTH.max(1)) as u8;
-            let g = (y * 255 / FB_HEIGHT.max(1)) as u8;
-            let b = 128u8;
-            let color: u32 = (b as u32) | ((g as u32) << 8) | ((r as u32) << 16);
-            put_pixel(x, y, color);
-        }
-    }
 }
 
 /// Affiche le splash XILI centré, en conservant le fond sombre de la marque.

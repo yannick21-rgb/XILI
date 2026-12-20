@@ -36,6 +36,7 @@ mod net;
 mod ps2;
 mod storage;
 mod pic;
+mod rtc;
 mod runtime;
 mod serial;
 mod syscall;
@@ -553,7 +554,7 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
         console::print(format_args!("J7.6: curseur OK\n"));
         // Initialiser le mini-compositor (J7.4+)
         unsafe { crate::wm::init(crate::fb::width(), crate::fb::height()) };
-        // AUTOSTART : le bureau (barre/panneau/dock) est peint automatiquement.
+        // AUTOSTART : la barre haute du bureau (§10.1) est peinte automatiquement.
         unsafe { crate::wm::paint() };
     } else {
         console::print(format_args!("J7.1: framebuffer absent ou echec\n"));

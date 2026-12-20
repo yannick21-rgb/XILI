@@ -81,6 +81,10 @@ unsafe fn init_timer() {
 fn handle_timer() {
     crate::serial::write_byte(b'T');
     tick();
+    // Horloge de la barre haute : une lecture CMOS toutes les 100 ms,
+    // repeint du bureau quand la seconde change (wm::tick est no-op
+    // tant que la barre n'a pas été dessinée une première fois).
+    crate::wm::tick();
 }
 
 const KEYBOARD_BUFFER_SIZE: usize = 64;

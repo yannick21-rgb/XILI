@@ -34,7 +34,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi iso-desktop iso-desktop-uefi esp run run-headless run-uefi run-esp test test-uefi test-uefi-hybrid test-j7-cursor test-j7-logo test-wm test-desktop test-net test-storage test-ahci test-busybox test-musl-cat clean
+.PHONY: all build iso iso-uefi iso-desktop iso-desktop-uefi esp run run-headless run-uefi run-esp test test-uefi test-uefi-hybrid test-j7-cursor test-j7-logo test-wm test-desktop test-barre test-net test-storage test-ahci test-busybox test-musl-cat clean
 
 all: iso
 
@@ -291,6 +291,12 @@ test-wm:
 # Première session graphique pilotée par un programme userland, capture comprise.
 test-desktop:
 	@python3 tools/test-desktop.py
+
+# Gate P1 — barre haute §10.1 : surface + filet + emblème + horloge RTC
+# + bascule de thème, et surtout l'absence du panneau latéral et du dock
+# que §10.1 refuse. Boot UEFI/OVMF + screendump, comme test-desktop.
+test-barre:
+	@python3 tools/test-barre.py
 
 # TODO 1 : retour de main libc + ls (struct stat / chemin exit).
 # build avec busybox ls -la puis vérifie la sortie et le code de sortie.

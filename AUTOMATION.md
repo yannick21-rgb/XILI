@@ -42,7 +42,8 @@ cd ~/XILI
 │  2. Construction des artéfacts│  make iso + iso-uefi + esp  │
 │  3. Exécution des tests     → make test, test-storage,      │
 │                              test-net, test-uefi,            │
-│                              test-uefi-hybrid, test-busybox  │
+│                              test-uefi-hybrid, test-barre,   │
+│                              test-busybox                    │
 │  4. Rapport                 → logs/latest_report.md         │
 └─────────────────────────────────────────────────────────────┘
 ```

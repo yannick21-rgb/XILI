@@ -1,7 +1,29 @@
 # État actuel du projet XILI
 
-Mis à jour après la création de l'ISO desktop autonome. Voir les sections
-ci-dessous pour les résultats datés et l'historique.
+Mis à jour après la mise en conformité de la barre haute avec
+`docs/DESIGN.md` §10.1. Voir les sections ci-dessous pour les résultats
+datés et l'historique.
+
+## Barre haute du bureau (P1) — 2026-12-20
+
+- Le bureau suit maintenant la structure gelée §10.1 : **une seule barre
+  en haut** (emblème + `XILI` à gauche, puces de tâches au centre avec
+  filet `primary` sur l'active, thème + horloge RTC à droite) ; le
+  panneau latéral et le dock que §10.1 refuse ont été supprimés.
+- Nouveaux fichiers : `kernel/src/rtc.rs` (horloge CMOS), 
+  `assets/logo/xili-embleme.rgb` + `tools/mk-embleme.py` (emblème 24 px).
+- Interactif : clic sur puce = fenêtre au premier plan, clic sur la
+  bascule = thème clair/sombre (jetons §4.3), horloge rafraîchie à la
+  seconde depuis le handler timer.
+- Porte `make test-barre` ajoutée (Test 7 de l'automation) : elle exige
+  la bande `surface` + filet, l'emblème, l'horloge et **l'absence** de
+  panneau/dock. Suite complète : `test`, `test-uefi`, `test-wm`,
+  `test-j7-logo`, `test-j7-cursor`, `test-uefi-hybrid`, `test-desktop`,
+  `test-barre` → 8/8 OK.
+- Suites : P2 (fenêtres §10.2/§10.5 : contrôles en bas à droite,
+  glisser/redimensionner, lisière), P3 (menu XILI + popover §10.7 avec
+  les indicateurs), P4 (mosaïque §10.6), P5 (thème clair complet +
+  mouvement §7).
 
 ## ISO desktop autonome
 
@@ -175,7 +197,7 @@ ne sont pas validés.
 | Userland Linux | Partiel : BusyBox `sh -c`, `exit 42` et lecture de fichier ext2 documentés | `ls` n'a pas de porte fiable; Alpine complète et shell interactif absents/non validés |
 | Réseau | Détection et pilotes/protocoles partiels | test-net ne couvre que la détection; pas de réseau utilisateur complet/TLS |
 | Stockage | IDE + ext2 monté explicitement comme racine, lookup/lecture et `getdents64` VFS passent; lecture DMA AHCI (SATA port 0) validée sous QEMU (`make test-ahci`, J6.5) | Permissions, erreurs disque, écriture AHCI, NVMe, matériel réel |
-| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2, `/dev/wm` et première session userland à six icônes validés sous QEMU | grandes surfaces multi-page, texte, barre/dock interactifs, vsync, animations, Wayland, DRM/KMS et GPU accéléré |
+| Graphique/entrée | framebuffer GOP, curseur logiciel, PS/2, `/dev/wm`, première session userland à six icônes et barre haute §10.1 (emblème, puces, thème, horloge RTC) validés sous QEMU | grandes surfaces multi-page, texte, contrôles de fenêtre, vsync, animations, Wayland, DRM/KMS et GPU accéléré |
 | Compatibilité Windows | expérimental/inachevé | chargeur PE ≠ Wine; pas de Win32 fonctionnel |
 | Matériel réel | non validé | USB, ACPI complet, audio, Wi-Fi, pilotes et installation |
 

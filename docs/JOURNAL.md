@@ -1,3 +1,44 @@
+## 2026-12-20 — P1 : barre haute du bureau (DESIGN.md §10.1)
+
+- **Portée** : la structure du bureau est maintenant celle de la maquette
+  (`prototype/`) et du spec gelé §10.1 — *une seule barre en haut, pas de
+  dock, pas de panneau latéral*. `wm::desktop_chrome` dessine : emblème
+  24 px + marque `XILI` à gauche, une puce par fenêtre au centre (filet
+  `primary` sur l'active), bascule de thème + horloge RTC à droite. Le
+  panneau « MENU XILI » et le dock `TERM/FILES/SET` sont supprimés, ainsi
+  que le clic-dock qui ouvrait des fenêtres (le menu viendra en P3).
+- **Jetons** : palette « Encre et soleil » §4.3 codée en dur
+  (`theme_tokens()`, sombre par défaut, thème clair commutable depuis la
+  barre — le clic bascule et repeint), géométrie §6 (barre 36 px =
+  `--barre-h`, filet 1 px, puces 28 px, échelle 4 pt).
+- **Nouveaux morceaux** : `kernel/src/rtc.rs` (lecture CMOS/RTC BCD ou
+  binaire, 12/24 h, garde UIP bornée à 50 k car appelée depuis IRQ 0),
+  `assets/logo/xili-embleme.rgb` (crop 24×24 du splash approuvé,
+  `tools/mk-embleme.py`), `wm::tick()` cadencé par le handler timer
+  (lecture toutes les 100 ms, repeint complet à la seconde changée).
+- **Interactions** : clic sur puce → `raise_window` (z max + 1 + focus) ;
+  clic sur la bascule → thème ; la zone menu reste inerte (P3). Les
+  puces sont triées par id (ordre de création) pour ne pas sauter au
+  focus, tronquées à 8 caractères et bornées à 520 px (max-width de la
+  maquette).
+- **Robustesse** : `draw_text_fb` ne sort plus de la table 5×7 sur un
+  octet UTF-8 (titre « Paramètres » → repli `?`) — avant : panic noyau.
+- **Porte** : `make test-barre` (`tools/test-barre.py`) — boot xili.iso
+  sous OVMF + screendump, vérifie bande `surface` + filet `rule` +
+  pixel exact de l'emblème + `:` déterministe de l'horloge `DD/MM HH:MM`
+  en `text-dim` + libellé de thème, et **exige** le fond splash intact en
+  (10,300) et (512,750) (ni panneau, ni dock). Branchée en Test 7 de
+  `automatiser_construction.sh` et dans `AUTOMATION.md`.
+- **Validation** : `test`, `test-uefi` (ISO+ESP), `test-wm`,
+  `test-j7-logo`, `test-j7-cursor`, `test-uefi-hybrid`, `test-desktop`,
+  `test-barre` — 8/8 OK.
+- **Reste (P2→P5)** : contrôles de fenêtre en bas à droite + glisser /
+  redimensionnement (extension du protocole `/dev/wm`), menu XILI +
+  popover §10.7 (indicateurs volume/Wi-Fi/batterie — absents tant que
+  les pilotes n'existent pas), mosaïque §10.6, thème clair sur les
+  fenêtres + mouvement §7.
+
+---
 ## 2026-11-20 — J7-D : evdev en anneau 3 + correction d'une race #GP
 
 - **J7-D validé** : `python3 tools/test-j7d.py` -> `TEST J7.3 OK`. Le probe

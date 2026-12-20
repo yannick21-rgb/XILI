@@ -170,6 +170,19 @@ run_tests() {
         echo "❌ $test_name"
         ((test_fail++))
     fi
+    sleep 1
+
+    # Test 7 : Barre haute du bureau (DESIGN.md §10.1) — bande + filet +
+    # emblème + horloge RTC + thème, et absence du panneau/dock refusés.
+    test_name="Barre haute §10.1 (bureau)"
+    echo "--- Test : $test_name"
+    if make test-barre 2>&1 | tail -5; then
+        echo "✅ $test_name"
+        ((test_pass++))
+    else
+        echo "❌ $test_name"
+        ((test_fail++))
+    fi
 
     echo "=== Résumé des tests ==="
     echo "✅ Passés : $test_pass"

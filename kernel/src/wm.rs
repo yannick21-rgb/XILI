@@ -517,7 +517,9 @@ unsafe fn draw_text_fb(x: i32, y: i32, text: &str, color: u32) {
     let mut cx = x;
     for b in text.bytes() {
         let c = if b >= b'a' && b <= b'z' { b - 32 } else { b };
-        let glyph = FONT_5X7[c as usize];
+        // La table s'arrête à 127 : un octet UTF-8 (titre « Paramètres »)
+        // ferait sortir le noyau du tableau. Repli sur '?'.
+        let glyph = FONT_5X7[if (c as usize) < 128 { c as usize } else { b'?' as usize }];
         for col in 0..5 {
             let bx = cx + col as i32;
             if bx < 0 || bx >= screen_w {
@@ -596,9 +598,111 @@ fn sort_windows_by_z() {
     }
 }
 
-/// Dessine le bureau (fond + barre supérieure + panneau + dock) autour du
-/// logo XILI. Appelé au début de `paint()`, avant les fenêtres (celles-ci
-/// passent dessus). Les libellés utilisent la police 5x7 (étape 2).
+// ---------------- Barre haute (DESIGN.md §10.1) ----------------
+//
+// Une seule barre en haut : menu à gauche, tâches au centre, thème +
+// horloge à droite. Pas de dock, pas de panneau latéral — tranché le
+// 2026-10-28 (« maximise l'espace vertical, tient sur 1280×800 »).
+// Les indicateurs système (volume/Wi-Fi/batterie, §10.7) viendront
+// avec le popover de réglages (P3).
+
+/// Hauteur de la barre (jeton maquette `--barre-h` : 36 px).
+const BAR_H: i32 = 36;
+/// Marge horizontale de la barre (jeton `--sp-2` : 8 px).
+const BAR_PAD: i32 = 8;
+/// Largeur max des puces de tâches (`.barre-taches` : max-width 520 px).
+const BAR_TACHES_MAX: i32 = 520;
+/// Géométrie d'une puce (hauteur `hit - 4`, bordure 1 px, padding 10).
+const BAR_CHIP_H: i32 = 28;
+const BAR_CHIP_Y: i32 = (BAR_H - BAR_CHIP_H) / 2;
+const BAR_CHIP_PAD: i32 = 10;
+const BAR_CHIP_GAP: i32 = 4;
+/// Texte 5x7 centré verticaalement dans la barre.
+const BAR_TEXT_Y: i32 = (BAR_H - 7) / 2;
+/// Emblème de la barre (§4.5.1 : 24 px, taille minimale validée).
+const EMBLEM_SIZE: usize = 24;
+
+static EMBLEM_RGB: [u8; EMBLEM_SIZE * EMBLEM_SIZE * 3] = *include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../assets/logo/xili-embleme.rgb"
+));
+
+/// Thème courant : sombre par défaut (§4, « un système calme se regarde
+/// plus souvent le soir »). La bascule est dans la barre ; les jetons des
+/// fenêtres basculeront en P5.
+static mut THEME_LIGHT: bool = false;
+/// La barre a été dessinée au moins une fois (le tic d'horloge s'y fie).
+static mut BAR_DRAWN: bool = false;
+/// Puces de tâches : (id, x0, x1) mises à jour à chaque dessin de barre.
+static mut BAR_CHIPS: [(u32, i32, i32); MAX_WINDOWS] = [(0, 0, 0); MAX_WINDOWS];
+static mut BAR_CHIP_COUNT: usize = 0;
+/// Zone de la bascule de thème (test de clic).
+static mut BAR_THEME_X0: i32 = 0;
+static mut BAR_THEME_X1: i32 = 0;
+/// Cadence de lecture du RTC (handler timer 100 Hz : 10 ticks = 100 ms).
+static mut CLOCK_TICK: u32 = 0;
+static mut CLOCK_SEC: u8 = 0xFF;
+
+/// Jetons de thème (§4.3) : (surface, rule, text, text-dim, primary).
+fn theme_tokens() -> (u32, u32, u32, u32, u32) {
+    if unsafe { THEME_LIGHT } {
+        // Thème clair : jetons `.clair` de la maquette.
+        (0x00FB_F9F5, 0x00DB_D7CF, 0x0012_151F, 0x0069_696B, 0x00BF_3900)
+    } else {
+        // Thème sombre (défaut) : jetons `.sombre` de la maquette.
+        (0x0020_222B, 0x002B_2D35, 0x00F6_F1E7, 0x008F_8E8D, 0x00FF_6B2C)
+    }
+}
+
+/// Libellé de puce : titre en majuscules, ASCII, tronqué à 8 caractères.
+fn chip_label(title: &[u8; 32]) -> ([u8; 8], usize) {
+    let mut out = [b' '; 8];
+    let mut len = 0usize;
+    for &b in title.iter() {
+        if b == 0 || len == 8 {
+            break;
+        }
+        out[len] = if b >= b'a' && b <= b'z' {
+            b - 32
+        } else if b < 0x20 || b >= 0x7F {
+            b'?'
+        } else {
+            b
+        };
+        len += 1;
+    }
+    while len > 0 && out[len - 1] == b' ' {
+        len -= 1;
+    }
+    (out, len)
+}
+
+/// Dessine l'emblème 24x24 (RGB8 cuit dans le splash) en (x, y).
+unsafe fn draw_emblem(x: i32, y: i32) {
+    let sw = fb::width() as i32;
+    let sh = fb::height() as i32;
+    let fb_virt = fb::base_virt() as *mut u32;
+    for dy in 0..EMBLEM_SIZE {
+        for dx in 0..EMBLEM_SIZE {
+            let px = x + dx as i32;
+            let py = y + dy as i32;
+            if px < 0 || py < 0 || px >= sw || py >= sh {
+                continue;
+            }
+            let i = (dy * EMBLEM_SIZE + dx) * 3;
+            let r = EMBLEM_RGB[i] as u32;
+            let g = EMBLEM_RGB[i + 1] as u32;
+            let b = EMBLEM_RGB[i + 2] as u32;
+            *fb_virt.add((py as usize) * (sw as usize) + (px as usize)) =
+                (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+/// Dessine la barre haute du bureau (§10.1) : emblème + marque à
+/// gauche, une puce par fenêtre au centre (filet `primary` sur
+/// l'active), bascule de thème et horloge RTC à droite. Appelé au début
+/// de `paint()`, avant les fenêtres (celles-ci passent dessus).
 static mut CHROME_PRINTED: bool = false;
 
 unsafe fn desktop_chrome() {
@@ -608,6 +712,7 @@ unsafe fn desktop_chrome() {
     let sw = fb::width() as i32;
     let sh = fb::height() as i32;
     let fb_virt = fb::base_virt() as *mut u32;
+    let (surface, rule, text, text_dim, primary) = theme_tokens();
 
     let put = |x: i32, y: i32, c: u32| unsafe {
         if x >= 0 && y >= 0 && (x as usize) < sw as usize && (y as usize) < sh as usize {
@@ -621,32 +726,174 @@ unsafe fn desktop_chrome() {
             }
         }
     };
+    // Contour 1 px : les filets portent l'élévation, pas l'ombre (§6).
+    let outline = |x0: i32, y0: i32, w: i32, h: i32, c: u32| {
+        fill(x0, y0, w, 1, c);
+        fill(x0, y0 + h - 1, w, 1, c);
+        fill(x0, y0, 1, h, c);
+        fill(x0 + w - 1, y0, 1, h, c);
+    };
 
-    // Le fond est le splash XILI dessiné au démarrage : on ne l'efface
-    // pas, les barres/panneau/dock se dessinent par-dessus.
-    // Barre supérieure
-    fill(0, 0, sw, 24, 0x00204060);
-    draw_text_fb(8, 6, "XILI", 0xFFFFFFFF);
-    draw_text_fb(sw - 84, 6, "DESKTOP", 0x00AAAAAA);
-    // Panneau gauche (autour du logo)
-    fill(0, 24, 72, sh - 24 - 48, 0x00182838);
-    draw_text_fb(6, 32, "MENU", 0x00CCCCCC);
-    draw_text_fb(6, 44, "XILI", 0xFFFFFFFF);
-    // Dock bas (icônes + libellés)
-    fill(0, sh - 48, sw, 48, 0x00204060);
-    let labels = ["TERM", "FILES", "SET"];
-    let n = labels.len() as i32;
-    let slot = sw / n;
-    for i in 0..n {
-        let cx = slot * i + slot / 2 - 18;
-        draw_text_fb(cx, sh - 30, labels[i as usize], 0xFFFFFFFF);
-        draw_text_fb(cx, sh - 14, "12", 0x00AAAAAA);
+    // Fond de la barre + filet inférieur. Le fond de l'écran reste le
+    // splash XILI dessiné au démarrage : on ne l'efface pas.
+    fill(0, 0, sw, BAR_H, surface);
+    fill(0, BAR_H - 1, sw, 1, rule);
+
+    // Gauche : bouton menu (emblème + marque). L'ouverture du menu
+    // viendra en P3 — la zone est pour l'instant inerte.
+    draw_emblem(BAR_PAD, (BAR_H - EMBLEM_SIZE as i32) / 2);
+    draw_text_fb(BAR_PAD + EMBLEM_SIZE as i32 + 8, BAR_TEXT_Y, "XILI", text);
+
+    // Centre : une puce par fenêtre ouverte. Tri par id (ordre de
+    // création) : les puces ne sautent pas quand le focus change.
+    let mut entries: [(u32, [u8; 8], usize, i32); MAX_WINDOWS] =
+        [(0, [b' '; 8], 0, 0); MAX_WINDOWS];
+    let mut count = 0usize;
+    for i in 0..WM_COUNT {
+        let (id, lab, ln) = match WM_WINDOWS[i] {
+            Some(ref w) => {
+                let (lab, ln) = chip_label(&w.title);
+                (w.id, lab, ln)
+            }
+            None => continue,
+        };
+        if ln == 0 {
+            continue;
+        }
+        // Largeur : bordures (2) + padding (10x2) + 6 px par caractère.
+        let width = ln as i32 * 6 + BAR_CHIP_PAD * 2 + 2;
+        let mut j = count;
+        while j > 0 && entries[j - 1].0 > id {
+            entries[j] = entries[j - 1];
+            j -= 1;
+        }
+        entries[j] = (id, lab, ln, width);
+        count += 1;
+    }
+    // Ne pas dépasser le max-width de la maquette : on tronque les
+    // dernières puces plutôt que de déborder sur les indicateurs.
+    let mut total;
+    loop {
+        total = 0i32;
+        for k in 0..count {
+            total += entries[k].3 + if k > 0 { BAR_CHIP_GAP } else { 0 };
+        }
+        if total <= BAR_TACHES_MAX || count == 0 {
+            break;
+        }
+        count -= 1;
+    }
+    let mut x = (sw - total) / 2;
+    BAR_CHIP_COUNT = 0;
+    for k in 0..count {
+        let (id, lab, ln, w) = entries[k];
+        let active = id == WM_FOCUSED as u32;
+        outline(
+            x,
+            BAR_CHIP_Y,
+            w,
+            BAR_CHIP_H,
+            if active { primary } else { rule },
+        );
+        let label = core::str::from_utf8(&lab[..ln]).unwrap_or("");
+        draw_text_fb(
+            x + 1 + BAR_CHIP_PAD,
+            BAR_TEXT_Y,
+            label,
+            if active { text } else { text_dim },
+        );
+        BAR_CHIPS[k] = (id, x, x + w);
+        BAR_CHIP_COUNT = k + 1;
+        x += w + BAR_CHIP_GAP;
     }
 
+    // Droite : bascule de thème (le libellé est le thème à basculer,
+    // comme la maquette) + horloge RTC au format « DD/MM HH:MM ».
+    let t = crate::rtc::now();
+    let mut clock = [0u8; 11];
+    clock[0] = b'0' + t.day / 10;
+    clock[1] = b'0' + t.day % 10;
+    clock[2] = b'/';
+    clock[3] = b'0' + t.month / 10;
+    clock[4] = b'0' + t.month % 10;
+    clock[5] = b' ';
+    clock[6] = b'0' + t.hour / 10;
+    clock[7] = b'0' + t.hour % 10;
+    clock[8] = b':';
+    clock[9] = b'0' + t.min / 10;
+    clock[10] = b'0' + t.min % 10;
+    let clock_x = sw - BAR_PAD - 11 * 6;
+    draw_text_fb(
+        clock_x,
+        BAR_TEXT_Y,
+        core::str::from_utf8(&clock).unwrap_or("--/-- --:--"),
+        text_dim,
+    );
+
+    let theme_label = if THEME_LIGHT { "SOMBRE" } else { "CLAIR" };
+    let theme_w = theme_label.len() as i32 * 6 + 16;
+    let theme_x1 = clock_x - 4;
+    let theme_x0 = theme_x1 - theme_w;
+    draw_text_fb(theme_x0 + 8, BAR_TEXT_Y, theme_label, text_dim);
+    BAR_THEME_X0 = theme_x0;
+    BAR_THEME_X1 = theme_x1;
+
+    BAR_DRAWN = true;
     if !CHROME_PRINTED {
         CHROME_PRINTED = true;
-        console::print(format_args!("wm: bureau: barre/panneau/dock dessinés ({}x{})\n", sw, sh));
+        console::print(format_args!(
+            "wm: bureau: barre haute dessinée ({}x{})\n",
+            sw, sh
+        ));
     }
+}
+
+/// Battement de l'horloge de la barre (appelé par le handler timer à
+/// 100 Hz) : lit le RTC toutes les 100 ms et repeint le bureau quand
+/// la seconde change. C'est un repeint complet — pas seulement la zone
+/// de l'horloge — car une fenêtre déplacée sur la barre doit repasser
+/// dessous.
+pub fn tick() {
+    unsafe {
+        if !BAR_DRAWN || !fb::is_ready() {
+            return;
+        }
+        CLOCK_TICK += 1;
+        if CLOCK_TICK < 10 {
+            return;
+        }
+        CLOCK_TICK = 0;
+        let t = crate::rtc::now();
+        if t.sec != CLOCK_SEC {
+            CLOCK_SEC = t.sec;
+            paint();
+        }
+    }
+}
+
+/// Active `id` et la monte au premier plan (z max + 1).
+unsafe fn raise_window(id: i32) {
+    let mut top = 0u32;
+    let mut i = 0;
+    while i < WM_COUNT {
+        if let Some(ref w) = WM_WINDOWS[i] {
+            if w.z > top {
+                top = w.z;
+            }
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < WM_COUNT {
+        if let Some(ref mut w) = WM_WINDOWS[i] {
+            if w.id == id as u32 {
+                w.z = top + 1;
+                break;
+            }
+        }
+        i += 1;
+    }
+    focus_window(id);
 }
 
 /// Peint toutes les fenêtres dans l'ordre z-order, puis le curseur.
@@ -655,7 +902,7 @@ pub unsafe fn paint() {
         return;
     }
 
-    // Bureau (barre/panneau/dock) avant les fenêtres
+    // Bureau (barre haute) avant les fenêtres
     desktop_chrome();
 
     // Trier les fenêtres par z-order (premier en premier)
@@ -755,7 +1002,8 @@ pub unsafe fn paint() {
 /// - clic sur une fenêtre : la focus (la plus haute au z).
 /// - bouton pressé + mouvement : drag / déplacement de la fenêtre.
 /// - clic sur le « X » (coin haut-droit du titre) : fermer la fenêtre.
-/// - clic dans le dock (bas) sur une icône : ouvrir l'application.
+/// - clic dans la barre haute : puce = fenêtre au premier plan,
+///   bascule de thème (le menu viendra en P3).
 /// - bouton relâché : finir le drag.
 pub unsafe fn mouse_move(x: i32, y: i32, buttons: u8) -> bool {
     if !fb::is_ready() {
@@ -765,7 +1013,6 @@ pub unsafe fn mouse_move(x: i32, y: i32, buttons: u8) -> bool {
     let h = fb::height() as i32;
     let cx = x.clamp(0, w - 1);
     let cy = y.clamp(0, h - 1);
-    let dock_top = h - 48;
 
     if buttons != 0 {
         if DRAGGING {
@@ -789,21 +1036,25 @@ pub unsafe fn mouse_move(x: i32, y: i32, buttons: u8) -> bool {
             evdev::push_mouse_event(dx, -dy, buttons);
             return true;
         }
-        if cy >= dock_top {
-            let slot = (w / 3).max(1);
-            let idx = (cx / slot).clamp(0, 2) as usize;
-            let (title, color): (&str, u32) = match idx {
-                0 => ("Terminal", 0x00206040),
-                1 => ("Files", 0x00604020),
-                _ => ("Settings", 0x00404060),
-            };
-            let ww = 420i32.min(w - 20);
-            let wh = 260i32.min(h - 90);
-            let wx = (w - ww) / 2;
-            let wy = (h - wh) / 2 + 24;
-            let id = create_window(title.as_bytes(), wx, wy, ww, wh, color) as i32;
-            if id >= 0 {
-                WM_FOCUSED = id;
+        // Barre haute (§10.1) : le clic n'appartient jamais aux fenêtres.
+        if cy < BAR_H {
+            let mut i = 0;
+            while i < BAR_CHIP_COUNT {
+                let (id, x0, x1) = BAR_CHIPS[i];
+                if cx >= x0 && cx < x1 {
+                    raise_window(id as i32);
+                    paint();
+                    evdev::push_mouse_event(0, 0, buttons);
+                    return true;
+                }
+                i += 1;
+            }
+            if cx >= BAR_THEME_X0 && cx < BAR_THEME_X1 {
+                THEME_LIGHT = !THEME_LIGHT;
+                console::print(format_args!(
+                    "wm: thème → {}\n",
+                    if THEME_LIGHT { "clair" } else { "sombre" }
+                ));
                 paint();
             }
             evdev::push_mouse_event(0, 0, buttons);

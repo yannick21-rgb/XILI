@@ -34,7 +34,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi iso-desktop iso-desktop-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-j7-logo test-wm test-desktop test-net test-storage test-ahci test-busybox test-musl-cat clean
+.PHONY: all build iso iso-uefi iso-desktop iso-desktop-uefi esp run run-headless run-uefi run-esp test test-uefi test-uefi-hybrid test-j7-cursor test-j7-logo test-wm test-desktop test-net test-storage test-ahci test-busybox test-musl-cat clean
 
 all: iso
 
@@ -250,6 +250,24 @@ test-uefi: iso-uefi esp
 	  && ! grep -q "!" $(UEFI_LOG) \
 	  && echo "TEST OK — UEFI ESP (J1 + J2.3 + J2.3b + J2.4 + J2.9 + J2.5c + J2.7 + J2.7b + J2.8 + J7.2/J7.3 PS/2)" \
 	  || (echo "TEST UEFI ECHEC (ESP)"; tail -40 $(UEFI_LOG); exit 1)
+
+# Porte matériel réelle : xili.iso (GRUB « BIOS » de boot/grub.cfg) booté
+# par le firmware UEFI, exactement le chemin d'un portable moderne. Avant
+# la correction du 2026-12-20, ce chemin échouait sur le matériel réel :
+#   error: serial port 'com0' isn't found. / terminal 'serial' isn't found
+#   WARNING: no console will be available to OS
+#   error: no suitable video mode found.  → GRUB abandonnait avant le noyau
+# (le module multiboot2 UEFI ne charge pas efi_gop tout seul). Le gate
+# exige le noyau, le framebuffer et l'absence de ces erreurs GRUB.
+test-uefi-hybrid: iso
+	@cp $(OVMF_VARS) ovmf-vars.fd
+	@timeout 60 $(QEMU_UEFI) -cdrom $(ISO) -m 512M -nographic -no-reboot > $(UEFI_LOG) 2>&1 || true
+	@grep -q "J1: noyau charge" $(UEFI_LOG) \
+	  && grep -q "J7.1: framebuffer [0-9]" $(UEFI_LOG) \
+	  && grep -q "J7.1: framebuffer OK" $(UEFI_LOG) \
+	  && ! grep -qiE "isn't found|no suitable video mode|no console will be available" $(UEFI_LOG) \
+	  && echo "TEST OK — ISO hybride booté en UEFI (GRUB sans erreur + framebuffer)" \
+	  || (echo "TEST ECHEC — ISO hybride UEFI"; tail -40 $(UEFI_LOG); exit 1)
 
 # Preuve J7-B2 : le curseur logiciel suit bien la souris.
 #

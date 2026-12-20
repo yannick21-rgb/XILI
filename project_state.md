@@ -150,6 +150,20 @@ ne sont pas validés.
   isolé échoue en lien (`R_X86_64_32`, `.bootrodata`, linker.ld:84).
   Le Makefile passe par `RUSTFLAGS` avec `-C link-arg=-no-pie` ; le
   rebuild direct sans ces flags casse. À vérifier si le noyau change.
+- Boot matériel réel (2026-12-20) : un portable UEFI ne chargeait pas
+  `xili.iso` — GRUB s'arrêtait avec « serial port 'com0' isn't found »,
+  « WARNING: no console will be available to OS » puis « no suitable
+  video mode found ». Cause : `boot/grub.cfg` forçait `terminal_output
+  serial` (pas de port COM) et ne chargeait aucun pilote image ; le
+  module multiboot2 UEFI ne dépend que de `video`, pas de `efi_gop`
+  (en BIOS il dépend de `vbe`, d'où le succès sous QEMU). Corrigé :
+  `insmod all_video` + gfxterm avec repli console texte, console série
+  en `if` optionnelle ajoutée par `--append`. Porte `make
+  test-uefi-hybrid` (xili.iso sous OVMF : noyau + framebuffer exigés,
+  erreurs GRUB interdites) ajoutée et branchée dans
+  `automatiser_construction.sh` ; `make test`, `test-uefi` (ISO + ESP),
+  `test-wm`, `test-desktop` et la nouvelle porte passent. Reste à
+  confirmer sur le matériel physique.
 
 ## État pratique des jalons
 

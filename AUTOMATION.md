@@ -41,7 +41,8 @@ cd ~/XILI
 │  1. Build du noyau          → cargo build --release         │
 │  2. Construction des artéfacts│  make iso + iso-uefi + esp  │
 │  3. Exécution des tests     → make test, test-storage,      │
-│                              test-net, test-uefi, test-busybox│
+│                              test-net, test-uefi,            │
+│                              test-uefi-hybrid, test-busybox  │
 │  4. Rapport                 → logs/latest_report.md         │
 └─────────────────────────────────────────────────────────────┘
 ```

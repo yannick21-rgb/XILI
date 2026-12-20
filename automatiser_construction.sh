@@ -147,7 +147,20 @@ run_tests() {
     fi
     sleep 1
 
-    # Test 5 : Test busybox
+    # Test 5 : ISO hybride booté en UEFI (chemin matériel réel : portable
+    # sans port COM, pilotes image efi_gop requis pour le framebuffer).
+    test_name="ISO hybride en UEFI (matériel réel)"
+    echo "--- Test : $test_name"
+    if make test-uefi-hybrid 2>&1 | tail -5; then
+        echo "✅ $test_name"
+        ((test_pass++))
+    else
+        echo "❌ $test_name"
+        ((test_fail++))
+    fi
+    sleep 1
+
+    # Test 6 : Test busybox
     test_name="J4.2 BusyBox sh"
     echo "--- Test : $test_name"
     if make test-busybox 2>&1 | tail -5; then

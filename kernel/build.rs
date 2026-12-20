@@ -14,6 +14,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", initrd.display());
     println!("cargo:rerun-if-env-changed=XILI_INITRD");
     println!("cargo:rerun-if-env-changed=XILI_BUSYBOX_CMD");
+    // XILI_USERLAND change le userland compilé dans le noyau (option_env!
+    // dans main.rs). Sans ce suivi, cargo garde un noyau « desktop » après
+    // `make iso-desktop` et le `make iso` suivant embarque le mauvais
+    // userland jusqu'au prochain changement de source.
+    println!("cargo:rerun-if-env-changed=XILI_USERLAND");
 
     // Linker script (layout higher-half, BSS, symboles _bss_start/_bss_end/_kend)
     let kernel_linker = format!("{}/linker.ld", manifest_dir);

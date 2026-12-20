@@ -1,4 +1,4 @@
-//! J7 — Framebuffer VBE/GOP + curseur logiciel (stub BIOS).
+//! J7 — Framebuffer Multiboot2 VBE/GOP + curseur logiciel.
 
 use crate::console;
 use crate::mbi;
@@ -22,7 +22,7 @@ static mut FB_BPP: u8 = 0;
 
 // Curseur logiciel (J7-B2). Chaîne câblée : IRQ12 → irq::handle_mouse →
 // ps2::mouse_byte → fb::cursor_move. Le tracé n'est actif qu'en mode
-// graphique (fb::is_ready(), mode UEFI GOP) ; en BIOS texte, le chemin est
+// graphique (VBE BIOS ou GOP UEFI) ; en BIOS texte, le chemin est
 // ignoré. cursor_init() n'est appelé que si fb::is_ready().
 
 pub unsafe fn init(mbi: u32) -> bool {
@@ -41,7 +41,7 @@ pub unsafe fn init(mbi: u32) -> bool {
 
     if info.bpp != 32 || info.typ != 1 {
         if info.typ == 2 {
-            console::print(format_args!("J7.1: mode texte (BIOS sans graphique) — skip\n"));
+            console::print(format_args!("J7.1: mode texte (sans framebuffer) — skip\n"));
         } else {
             console::print(format_args!(
                 "J7.1: format non supporte (bpp={}, type={})\n",

@@ -2,6 +2,7 @@ TARGET   := x86_64-unknown-linux-gnu
 KERNEL   := target/$(TARGET)/release/kernel
 ISO      := xili.iso
 UEFI_ISO := xili-uefi.iso
+DESKTOP_ISO := xili-desktop-uefi.iso
 ESP_IMG  := xili-esp.img
 LOG      := /tmp/xili-serial.log
 UEFI_LOG := /tmp/xili-uefi-serial.log
@@ -33,7 +34,7 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-j7-logo test-wm test-desktop test-net test-storage test-ahci test-busybox test-musl-cat clean
+.PHONY: all build iso iso-uefi iso-desktop iso-desktop-uefi esp run run-headless run-uefi run-esp test test-uefi test-j7-cursor test-j7-logo test-wm test-desktop test-net test-storage test-ahci test-busybox test-musl-cat clean
 
 all: iso
 
@@ -56,6 +57,21 @@ iso-uefi: build
 	cp $(KERNEL) iso-uefi/boot/kernel
 	cp boot/grub-uefi.cfg iso-uefi/boot/grub/grub.cfg
 	grub-mkrescue -o $(UEFI_ISO) iso-uefi
+
+# ISO hybride de démonstration : le noyau embarque desktop.elf et shell.elf.
+# GRUB demande GOP/VBE; sans framebuffer, le noyau démarre shell.elf.
+iso-desktop: iso-desktop-uefi
+
+iso-desktop-uefi:
+	@nasm -f elf64 -o /tmp/xili-desktop.o tools/desktop.s
+	@ld -o /tmp/desktop.elf /tmp/xili-desktop.o
+	@python3 tools/mk-initrd.py /tmp/xili-desktop-initrd.cpio /tmp/desktop.elf tools/shell.elf >/dev/null
+	@XILI_INITRD=/tmp/xili-desktop-initrd.cpio XILI_USERLAND=desktop.elf RUSTFLAGS="$(RUSTFLAGS)" cargo build --release
+	@rm -rf /tmp/xili-desktop-iso-root
+	@mkdir -p /tmp/xili-desktop-iso-root/boot/grub
+	@cp $(KERNEL) /tmp/xili-desktop-iso-root/boot/kernel
+	@cp boot/grub-uefi.cfg /tmp/xili-desktop-iso-root/boot/grub/grub.cfg
+	@grub-mkrescue -o $(DESKTOP_ISO) /tmp/xili-desktop-iso-root
 
 # UEFI sur disque : une vraie ESP (partition FAT32 type 0xEF).
 esp: build
@@ -355,4 +371,4 @@ test-musl-cat:
 
 clean:
 	cargo clean
-	rm -rf iso iso-uefi $(ISO) $(UEFI_ISO) $(ESP_IMG) ovmf-vars.fd
+	rm -rf iso iso-uefi $(ISO) $(UEFI_ISO) $(DESKTOP_ISO) $(ESP_IMG) ovmf-vars.fd

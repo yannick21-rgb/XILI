@@ -52,6 +52,7 @@ entièrement `no_std` et n'utilise que `core`.
 make build        # compile le noyau
 make iso          # construit xili.iso (BIOS)
 make iso-uefi     # construit xili-uefi.iso (UEFI, ISO hybride)
+make iso-desktop  # ISO complète : bureau UEFI/GOP ou BIOS/VBE, shell de repli
 make esp          # construit xili-esp.img (UEFI, vraie ESP)
 make run          # boote dans QEMU avec affichage + série
 make run-headless # boote sans affichage (série dans le terminal)
@@ -62,7 +63,7 @@ make test-uefi    # UEFI : les deux chemins sous OVMF (ISO + ESP)
 make test-storage # IDE/ext2 de démonstration
 make test-net     # détection de virtio-net seulement
 make test-j7-cursor # déplacement du curseur sous QEMU/OVMF
-make test-desktop # premier bureau userland : 6 fenêtres et 6 icônes sous OVMF
+make test-desktop # vérifie logo + 6 icônes UEFI/GOP et BIOS/VBE sous QEMU
 make test-j7-logo # vérifie le logo XILI sous QEMU/OVMF
 make test-busybox # smoke test BusyBox sh -c + echo
 make test-busybox-exit # BusyBox sh -c 'exit 42'

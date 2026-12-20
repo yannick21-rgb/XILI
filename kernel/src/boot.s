@@ -38,6 +38,16 @@ mb_start:
     .long mb_end - mb_start                         /* longueur */
     .long -(0xE85250D6 + 0 + (mb_end - mb_start))   /* checksum */
     .align 8
+    /* Demander un framebuffer graphique au chargeur quand disponible.
+     * Taille 20 : en-tête + largeur, hauteur, profondeur. Flags=0 garde
+     * le démarrage possible si le firmware BIOS n'offre pas ce mode. */
+    .short 5                                        /* framebuffer tag */
+    .short 0                                        /* optionnel */
+    .long 20
+    .long 1024                                      /* largeur préférée */
+    .long 768                                       /* hauteur préférée */
+    .long 32                                        /* profondeur préférée */
+    .align 8
     .short 0                                        /* tag fin */
     .short 0
     .long 8

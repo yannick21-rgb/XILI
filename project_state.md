@@ -1,7 +1,19 @@
 # État actuel du projet XILI
 
-Mis à jour le 2026-12-19 : correction du régression PT_TLS (busybox/alpine) et
-des portes logo/curseur. Voir les sections ci-dessous pour l'historique daté.
+Mis à jour après la création de l'ISO desktop autonome. Voir les sections
+ci-dessous pour les résultats datés et l'historique.
+
+## ISO desktop autonome
+
+- `make iso-desktop` produit `xili-desktop-uefi.iso` : l'ISO hybride contient GRUB,
+  le noyau, le logo embarqué, `desktop.elf` et `shell.elf` dans l'initrd.
+- `make test-desktop` : **réussi** sous QEMU en UEFI/GOP et BIOS/VBE. Les deux
+  chemins vérifient la capture 1024×768, le logo et les six icônes userland.
+- L'en-tête Multiboot2 demande maintenant le framebuffer 1024×768×32,
+  facultativement. Si le BIOS ne propose pas VBE, le noyau démarre `shell.elf`
+  au lieu de faire échouer `desktop.elf`.
+- `BOOTX64.EFI` reste non signé : Secure Boot doit être désactivé pour le
+  chemin UEFI. Le chemin BIOS testé n'utilise pas Secure Boot.
 
 ## Vérifié le 2026-12-19
 

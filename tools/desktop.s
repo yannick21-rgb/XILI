@@ -69,30 +69,30 @@ _start:
     js fail
     mov r12, rax                 ; fd /dev/wm
 
-    ; Icônes compactes : une surface 31x31 tient dans une page slab.
-    CREATE_WINDOW title_files, 40, 92, 40, 40, 0
-    DRAW_FILL r13, 0, 0, 40, 40, 0x001A2030
-    DRAW_FILL r13, 7, 19, 17, 17, 0x00FF6B2D
+    ; Icônes compactes : chaque surface tient dans une page slab.
+    CREATE_WINDOW title_files, 40, 92, 31, 31, 0
+    DRAW_FILL r13, 0, 0, 31, 31, 0x001A2030
+    DRAW_FILL r13, 7, 7, 17, 17, 0x00FF6B2D
 
-    CREATE_WINDOW title_apps, 96, 92, 40, 40, 0
-    DRAW_FILL r13, 0, 0, 40, 40, 0x001A2030
-    DRAW_FILL r13, 7, 19, 17, 17, 0x00FFC53D
+    CREATE_WINDOW title_apps, 96, 92, 31, 31, 0
+    DRAW_FILL r13, 0, 0, 31, 31, 0x001A2030
+    DRAW_FILL r13, 7, 7, 17, 17, 0x00FFC53D
 
-    CREATE_WINDOW title_settings, 152, 92, 40, 40, 0
-    DRAW_FILL r13, 0, 0, 40, 40, 0x001A2030
-    DRAW_FILL r13, 7, 19, 17, 17, 0x0082AFC8
+    CREATE_WINDOW title_settings, 152, 92, 31, 31, 0
+    DRAW_FILL r13, 0, 0, 31, 31, 0x001A2030
+    DRAW_FILL r13, 7, 7, 17, 17, 0x0082AFC8
 
-    CREATE_WINDOW title_terminal, 208, 92, 40, 40, 0
-    DRAW_FILL r13, 0, 0, 40, 40, 0x001A2030
-    DRAW_FILL r13, 7, 19, 17, 17, 0x00F5F1E6
+    CREATE_WINDOW title_terminal, 208, 92, 31, 31, 0
+    DRAW_FILL r13, 0, 0, 31, 31, 0x001A2030
+    DRAW_FILL r13, 7, 7, 17, 17, 0x00F5F1E6
 
-    CREATE_WINDOW title_trash, 264, 92, 40, 40, 0
-    DRAW_FILL r13, 0, 0, 40, 40, 0x001A2030
-    DRAW_FILL r13, 7, 19, 17, 17, 0x004B5870
+    CREATE_WINDOW title_trash, 264, 92, 31, 31, 0
+    DRAW_FILL r13, 0, 0, 31, 31, 0x001A2030
+    DRAW_FILL r13, 7, 7, 17, 17, 0x004B5870
 
-    CREATE_WINDOW title_network, 320, 92, 40, 40, 0
-    DRAW_FILL r13, 0, 0, 40, 40, 0x001A2030
-    DRAW_FILL r13, 7, 19, 17, 17, 0x003F9B74
+    CREATE_WINDOW title_network, 320, 92, 31, 31, 0
+    DRAW_FILL r13, 0, 0, 31, 31, 0x001A2030
+    DRAW_FILL r13, 7, 7, 17, 17, 0x003F9B74
 
     ; Marqueur série : la capture ne valide le bureau qu'après tous les fills.
     mov rax, 1

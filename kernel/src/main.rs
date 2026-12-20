@@ -602,6 +602,15 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             _ => None,
         };
         if let Some(userland) = userland {
+            // L'image desktop est également hybride BIOS/UEFI. Sur les
+            // machines BIOS texte sans framebuffer, démarrer le shell livré
+            // dans le même initrd au lieu de faire échouer desktop.elf.
+            if userland == "desktop.elf" && !unsafe { crate::fb::is_ready() } {
+                console::print(format_args!(
+                    "J7: framebuffer absent; repli vers shell.elf\n"
+                ));
+                run_initrd_elf("shell.elf", user_stack_top);
+            }
             run_initrd_elf(userland, user_stack_top);
         } else {
             #[cfg(feature = "busybox-smoke")]

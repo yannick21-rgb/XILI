@@ -1,11 +1,14 @@
 TARGET   := x86_64-unknown-linux-gnu
 KERNEL   := target/$(TARGET)/release/kernel
 ISO      := xili.iso
-UEFI_ISO := xili-uefi.iso
-DESKTOP_ISO := xili-desktop-uefi.iso
+ISO_TEXT  := /tmp/xili-text.iso
 ESP_IMG  := xili-esp.img
 LOG      := /tmp/xili-serial.log
 UEFI_LOG := /tmp/xili-uefi-serial.log
+# Initrd de l'ISO de demonstration : l'initrd de reference + desktop.elf.
+MERGED_INITRD := /tmp/xili-merged-initrd.cpio
+# Noyau « shell » pour l'entree du menu (meme initrd, comportement normal).
+SHELL_KERNEL := /tmp/kernel-shell
 
 OVMF_CODE := /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS := /usr/share/OVMF/OVMF_VARS_4M.fd
@@ -34,47 +37,54 @@ QEMU_UEFI := qemu-system-x86_64 -machine q35 \
              -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
              -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd
 
-.PHONY: all build iso iso-uefi iso-desktop iso-desktop-uefi esp run run-headless run-uefi run-esp test test-uefi test-uefi-hybrid test-j7-cursor test-j7-logo test-wm test-desktop test-barre test-net test-storage test-ahci test-busybox test-musl-cat clean
+.PHONY: all build iso kernel-merged kernel-shell esp run run-headless run-uefi run-esp test test-uefi test-uefi-hybrid test-j7-cursor test-j7-logo test-wm test-desktop test-barre test-net test-storage test-ahci test-busybox test-musl-cat clean
 
 all: iso
 
 build:
 	RUSTFLAGS="$(RUSTFLAGS)" cargo build --release
 
-# BIOS : GRUB chargé depuis le MBR de l'ISO.
-iso: build
-	rm -rf iso
-	mkdir -p iso/boot/grub
-	cp $(KERNEL) iso/boot/kernel
-	cp boot/grub.cfg iso/boot/grub/grub.cfg
-	grub-mkrescue -o $(ISO) iso
+# Noyau de l'ISO de demonstration : meme binaire, il choisit le userland au
+# boot (xili.userland=, bureau si framebuffer, sinon shell + spin J3.6).
+# L'initrd contient l'initrd de reference + desktop.elf.
+# XILI_USERLAND / XILI_INITRD restent surchargeables par l'environnement :
+# les portes d'acceptation (test-wm) y injectent leur probe userland.
+kernel-merged: $(MERGED_INITRD)
+	@XILI_USERLAND=$(if $(XILI_USERLAND),$(XILI_USERLAND),auto) XILI_INITRD=$(if $(XILI_INITRD),$(XILI_INITRD),$(MERGED_INITRD)) RUSTFLAGS="$(RUSTFLAGS)" cargo build --release
 
-# UEFI : même noyau, GRUB lancé par le firmware. L'entrée El Torito EFI de
-# l'ISO pointe vers une petite image FAT que grub-mkrescue sait construire.
-iso-uefi: build
-	rm -rf iso-uefi
-	mkdir -p iso-uefi/boot/grub
-	cp $(KERNEL) iso-uefi/boot/kernel
-	cp boot/grub-uefi.cfg iso-uefi/boot/grub/grub.cfg
-	grub-mkrescue -o $(UEFI_ISO) iso-uefi
+kernel-shell: $(MERGED_INITRD)
+	@XILI_INITRD=$(if $(XILI_INITRD),$(XILI_INITRD),$(MERGED_INITRD)) CARGO_TARGET_DIR=target-shell RUSTFLAGS="$(RUSTFLAGS)" cargo build --release
+	@cp target-shell/x86_64-unknown-linux-gnu/release/kernel $(SHELL_KERNEL)
 
-# ISO hybride de démonstration : le noyau embarque desktop.elf et shell.elf.
-# GRUB demande GOP/VBE; sans framebuffer, le noyau démarre shell.elf.
-iso-desktop: iso-desktop-uefi
-
-iso-desktop-uefi:
+$(MERGED_INITRD): assets/initrd.cpio tools/desktop.s
 	@nasm -f elf64 -o /tmp/xili-desktop.o tools/desktop.s
 	@ld -o /tmp/desktop.elf /tmp/xili-desktop.o
-	@python3 tools/mk-initrd.py /tmp/xili-desktop-initrd.cpio /tmp/desktop.elf tools/shell.elf >/dev/null
-	@XILI_INITRD=/tmp/xili-desktop-initrd.cpio XILI_USERLAND=desktop.elf RUSTFLAGS="$(RUSTFLAGS)" cargo build --release
-	@rm -rf /tmp/xili-desktop-iso-root
-	@mkdir -p /tmp/xili-desktop-iso-root/boot/grub
-	@cp $(KERNEL) /tmp/xili-desktop-iso-root/boot/kernel
-	@cp boot/grub-uefi.cfg /tmp/xili-desktop-iso-root/boot/grub/grub.cfg
-	@grub-mkrescue -o $(DESKTOP_ISO) /tmp/xili-desktop-iso-root
+	@python3 tools/initrd-add.py $(MERGED_INITRD) assets/initrd.cpio /tmp/desktop.elf
+
+# ISO unique et hybride (BIOS/UEFI) avec menu GRUB : bureau par defaut,
+# puis "shell" et "bureau force" par ligne de commande.
+iso: kernel-merged kernel-shell
+	@rm -rf iso
+	@mkdir -p iso/boot/grub
+	@cp $(KERNEL) iso/boot/kernel
+	@cp $(SHELL_KERNEL) iso/boot/kshell
+	@cp boot/grub.cfg iso/boot/grub/grub.cfg
+	@grub-mkrescue -o $(ISO) iso
+
+# ISO de test : meme noyau, mais l'entree par defaut est "shell" (le
+# bureau n'est pas le objectif des portes texte, et -nographic expose
+# quand meme un framebuffer que l'autodetection prendrait pour un ecran).
+iso-text: kernel-merged kernel-shell
+	@rm -rf /tmp/xili-text-iso
+	@mkdir -p /tmp/xili-text-iso/boot/grub
+	@cp $(KERNEL) /tmp/xili-text-iso/boot/kernel
+	@cp $(SHELL_KERNEL) /tmp/xili-text-iso/boot/kshell
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' \
+		boot/grub.cfg > /tmp/xili-text-iso/boot/grub/grub.cfg
+	@grub-mkrescue -o $(ISO_TEXT) /tmp/xili-text-iso
 
 # UEFI sur disque : une vraie ESP (partition FAT32 type 0xEF).
-esp: build
+esp: kernel-merged kernel-shell
 	tools/mk-esp.sh $(ESP_IMG)
 
 run: iso
@@ -83,9 +93,9 @@ run: iso
 run-headless: iso
 	qemu-system-x86_64 -cdrom $(ISO) -m 512M -nographic -no-reboot
 
-run-uefi: iso-uefi
+run-uefi: iso
 	@cp $(OVMF_VARS) ovmf-vars.fd
-	$(QEMU_UEFI) -cdrom $(UEFI_ISO) -m 512M -nographic -no-reboot
+	$(QEMU_UEFI) -cdrom $(ISO) -m 512M -nographic -no-reboot
 
 run-esp: esp
 	@cp $(OVMF_VARS) ovmf-vars.fd
@@ -121,8 +131,8 @@ run-esp: esp
 # le no-op de 76172ca..29b79c0 masquait un bug du chargeur ELF (débordement
 # du BSS sur la table de pages), pas un problème PS/2. Ces marqueurs sont
 # imprimés IRQ masquées (ps2::marker) pour ne pas être découpés par un tick.
-test: iso
-	@(sleep 20; printf 'hello.elf\n'; sleep 2) | timeout 45 qemu-system-x86_64 -cdrom $(ISO) -m 512M -display none -serial stdio -monitor none -no-reboot > $(LOG) 2>&1 || true
+test: iso-text
+	@(sleep 20; printf 'hello.elf\n'; sleep 2) | timeout 45 qemu-system-x86_64 -cdrom $(ISO_TEXT) -m 512M -display none -serial stdio -monitor none -no-reboot > $(LOG) 2>&1 || true
 	@# GRUB/QEMU avale les 2 premiers octets du flux serie au demarrage :
 	# les marqueurs du debut du boot perdent leurs 2 premiers caracteres
 	# (« J2.3: » arrive « 2.3: »). On normalise le log avant de tester.
@@ -154,9 +164,9 @@ test: iso
 
 # J6 : stockage IDE + ext2 — le disque ext2 de test doit contenir
 # hello.txt dont le contenu est lu par le noyau au boot.
-test-storage: iso
+test-storage: iso-text
 	@if [ ! -f /tmp/xili-disk.img ]; then dd if=/dev/zero of=/tmp/xili-disk.img bs=1M count=16 2>/dev/null && mkfs.ext2 -q /tmp/xili-disk.img && echo "hello from ext2 disk" > /tmp/hello.txt && echo "write /tmp/hello.txt hello.txt" | debugfs -w /tmp/xili-disk.img 2>/dev/null; fi
-	@timeout 70 qemu-system-x86_64 -cdrom $(ISO) -m 512M -nographic -no-reboot -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > $(LOG) 2>&1 || true
+	@timeout 70 qemu-system-x86_64 -cdrom $(ISO_TEXT) -m 512M -nographic -no-reboot -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > $(LOG) 2>&1 || true
 	@grep -q "J6.1: IDE OK" $(LOG) \
 	  && grep -q "J6.2: ext2 OK" $(LOG) \
 	  && grep -q "J6.2b: ext2 montee comme racine VFS" $(LOG) \
@@ -178,7 +188,7 @@ test-ahci:
 	@rm -rf /tmp/xili-ahci-iso
 	@mkdir -p /tmp/xili-ahci-iso/boot/grub
 	@cp $(KERNEL) /tmp/xili-ahci-iso/boot/kernel
-	@cp boot/grub.cfg /tmp/xili-ahci-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-ahci-iso/boot/grub/grub.cfg
 	@grub-mkrescue -o /tmp/xili-ahci.iso /tmp/xili-ahci-iso >/dev/null
 	@timeout 70 qemu-system-x86_64 -machine q35 -cdrom /tmp/xili-ahci.iso -m 512M -nographic -no-reboot \
 	  -drive format=raw,file=/tmp/xili-ahci-disk.img,if=none,id=ahci0 \
@@ -199,8 +209,8 @@ test-net: iso
 
 # J4-A : sonde des nouveaux syscalls (lseek, getdents64, mprotect,
 # munmap, uname). Le shell lance le programme passe en variable PROBE.
-test-j4a: iso
-	@(sleep 12; printf '$(PROBE)\n'; sleep 2) | timeout 60 qemu-system-x86_64 -cdrom $(ISO) -m 512M -serial stdio -monitor none -no-reboot > $(LOG) 2>&1 || true
+test-j4a: iso-text
+	@(sleep 12; printf '$(PROBE)\n'; sleep 2) | timeout 60 qemu-system-x86_64 -cdrom $(ISO_TEXT) -m 512M -serial stdio -monitor none -no-reboot > $(LOG) 2>&1 || true
 	@sed -i 's/^2\.3: tables de pages/J2.3: tables de pages/; s/^2\.4: allocateur/J2.4: allocateur/; s/^2\.5: IDT/J2.5: IDT/; s/^2\.5c: allocateur/J2.5c: allocateur/; s/^2\.6: PIC/J2.6: PIC/; s/^2\.6b: timer/J2.6b: timer/; s/^2\.7: planificateur/J2.7: planificateur/; s/^2\.7b: planificateur/J2.7b: planificateur/; s/^2\.8: scheduler/J2.8: scheduler/; s/^1: noyau charge/J1: noyau charge/' $(LOG)
 	@grep -q "J4: shell pret" $(LOG) \
 	  && grep -q "$(PROBE_MARKER)" $(LOG) \
@@ -213,9 +223,9 @@ test-j4a: iso
 # OVMF persiste son BootOrder dans le VARS : il faut donc des variables
 # fraîches avant CHAQUE boot, sinon le second démarre sur le périphérique
 # choisi par le premier et finit en PXE.
-test-uefi: iso-uefi esp
+test-uefi: iso-text esp
 	@cp $(OVMF_VARS) ovmf-vars.fd
-	@timeout 60 $(QEMU_UEFI) -cdrom $(UEFI_ISO) -m 512M -nographic -no-reboot > $(UEFI_LOG) 2>&1 || true
+	@timeout 60 $(QEMU_UEFI) -cdrom $(ISO_TEXT) -m 512M -nographic -no-reboot > $(UEFI_LOG) 2>&1 || true
 	@grep -q "J1: noyau charge" $(UEFI_LOG) && grep -q "J2.3: tables de pages" $(UEFI_LOG) \
 	  && grep -q "higher-half : OK" $(UEFI_LOG) \
 	  && grep -q "J2.9: isolation OK" $(UEFI_LOG) \
@@ -277,11 +287,11 @@ test-uefi-hybrid: iso
 # (4 x +20 en x, 4 x +10 en y depuis le centre de l'ecran). Un
 # regroupement decale des paquets PS/2 (octet parasite) fausse l'amplitude
 # et fait echouer le test.
-test-j7-cursor: iso-uefi
+test-j7-cursor: iso-text
 	@python3 tools/test-j7-cursor.py $(CURDIR)
 
 # J7.1 : capture UEFI framebuffer and verify that the XILI splash is visible.
-test-j7-logo: iso-uefi
+test-j7-logo: iso
 	@python3 tools/test-j7-logo.py $(CURDIR)
 
 # J7.4 : protocole /dev/wm — fenêtre + DRAW_FILL + POLL + QUIT depuis le userland.
@@ -308,7 +318,7 @@ test-busybox-ls:
 	@rm -rf /tmp/xili-bl-iso
 	@mkdir -p /tmp/xili-bl-iso/boot/grub
 	@cp $(KERNEL) /tmp/xili-bl-iso/boot/kernel
-	@cp boot/grub.cfg /tmp/xili-bl-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-bl-iso/boot/grub/grub.cfg
 	@grub-mkrescue -o /tmp/xili-bl.iso /tmp/xili-bl-iso >/dev/null
 	@timeout 20 qemu-system-x86_64 -cdrom /tmp/xili-bl.iso -m 512M -display none -serial file:/tmp/xili-bl.log -monitor none -no-reboot >/dev/null 2>&1 || true
 	@grep -q "ls_marker" /tmp/xili-bl.log && echo "TEST OK — busybox ls -la / (marqueur)" || (echo "TEST ECHEC — busybox ls"; tail -20 /tmp/xili-bl.log; exit 1)
@@ -324,7 +334,7 @@ test-fork3:
 	@rm -rf /tmp/xili-f3-iso
 	@mkdir -p /tmp/xili-f3-iso/boot/grub
 	@cp $(KERNEL) /tmp/xili-f3-iso/boot/kernel
-	@cp boot/grub.cfg /tmp/xili-f3-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-f3-iso/boot/grub/grub.cfg
 	@grub-mkrescue -o /tmp/xili-f3.iso /tmp/xili-f3-iso >/dev/null
 	@cp $(OVMF_VARS) ovmf-vars.fd
 	@timeout 20 qemu-system-x86_64 -machine q35 -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,unit=1,file=$(CURDIR)/ovmf-vars.fd -cdrom /tmp/xili-f3.iso -m 512M -display none -serial file:/tmp/xili-f3.log -monitor none -no-reboot >/dev/null 2>&1 || true
@@ -339,7 +349,7 @@ test-busybox:
 	@rm -rf /tmp/xili-busybox-iso
 	@mkdir -p /tmp/xili-busybox-iso/boot/grub
 	@cp $(KERNEL) /tmp/xili-busybox-iso/boot/kernel
-	@cp boot/grub.cfg /tmp/xili-busybox-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-busybox-iso/boot/grub/grub.cfg
 	@grub-mkrescue -o /tmp/xili-busybox.iso /tmp/xili-busybox-iso >/dev/null
 	@timeout 15 qemu-system-x86_64 -cdrom /tmp/xili-busybox.iso -m 512M -display none -serial file:/tmp/xili-busybox.log -monitor none -no-reboot >/dev/null 2>&1 || true
 	@grep -q "XILI_BUSYBOX_SH_OK" /tmp/xili-busybox.log \
@@ -355,7 +365,7 @@ test-busybox-exit:
 	@rm -rf /tmp/xili-be-iso
 	@mkdir -p /tmp/xili-be-iso/boot/grub
 	@cp $(KERNEL) /tmp/xili-be-iso/boot/kernel
-	@cp boot/grub.cfg /tmp/xili-be-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-be-iso/boot/grub/grub.cfg
 	@grub-mkrescue -o /tmp/xili-be.iso /tmp/xili-be-iso >/dev/null
 	@timeout 20 qemu-system-x86_64 -cdrom /tmp/xili-be.iso -m 512M -display none -serial file:/tmp/xili-be.log -monitor none -no-reboot >/dev/null 2>&1 || true
 	@grep -q "exit code 42" /tmp/xili-be.log && echo "TEST OK — busybox exit 42" || (echo "TEST ECHEC — busybox exit 42"; tail -20 /tmp/xili-be.log; exit 1)
@@ -367,7 +377,7 @@ test-alpine:
 	@if [ ! -f /tmp/xili-disk.img ]; then dd if=/dev/zero of=/tmp/xili-disk.img bs=1M count=16 2>/dev/null && mkfs.ext2 -q /tmp/xili-disk.img && echo "hello from ext2 disk" > /tmp/hello.txt && echo "write /tmp/hello.txt hello.txt" | debugfs -w /tmp/xili-disk.img 2>/dev/null; fi
 	@rm -rf /tmp/xili-alpine-iso
 	@mkdir -p /tmp/xili-alpine-iso/boot/grub
-	@cp boot/grub.cfg /tmp/xili-alpine-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-alpine-iso/boot/grub/grub.cfg
 	@XILI_INITRD=/tmp/xili-alpine-initrd.cpio XILI_BUSYBOX_CMD=cat RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke >/dev/null 2>&1
 	@cp $(KERNEL) /tmp/xili-alpine-iso/boot/kernel
 	@grub-mkrescue -o /tmp/xili-alpine.iso /tmp/xili-alpine-iso >/dev/null
@@ -386,7 +396,7 @@ test-musl-cat:
 	@if [ ! -f /tmp/xili-disk.img ]; then dd if=/dev/zero of=/tmp/xili-disk.img bs=1M count=16 2>/dev/null && mkfs.ext2 -q /tmp/xili-disk.img && echo "hello from ext2 disk" > /tmp/hello.txt && echo "write /tmp/hello.txt hello.txt" | debugfs -w /tmp/xili-disk.img 2>/dev/null; fi
 	@XILI_INITRD=/tmp/xili-musl-initrd.cpio XILI_BUSYBOX_CMD=cat RUSTFLAGS="$(RUSTFLAGS)" cargo build --release --features busybox-smoke >/dev/null 2>&1
 	@cp $(KERNEL) /tmp/xili-musl-iso/boot/kernel
-	@cp boot/grub.cfg /tmp/xili-musl-iso/boot/grub/grub.cfg
+	@sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' boot/grub.cfg > /tmp/xili-musl-iso/boot/grub/grub.cfg
 	@grub-mkrescue -o /tmp/xili-musl.iso /tmp/xili-musl-iso >/dev/null
 	@timeout 30 qemu-system-x86_64 -cdrom /tmp/xili-musl.iso -m 512M -nographic -no-reboot -drive format=raw,file=/tmp/xili-disk.img,if=ide,index=0 > /tmp/xili-musl-cat.log 2>&1 || true
 	@python3 tools/check-alpine.py /tmp/xili-musl-cat.log cat
@@ -395,4 +405,4 @@ test-musl-cat:
 
 clean:
 	cargo clean
-	rm -rf iso iso-uefi $(ISO) $(UEFI_ISO) $(DESKTOP_ISO) $(ESP_IMG) ovmf-vars.fd
+	rm -rf iso iso-uefi $(ISO) $(ESP_IMG) ovmf-vars.fd

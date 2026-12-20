@@ -20,7 +20,7 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(REPO, "tools")
-ISO = os.path.join(REPO, "xili-uefi.iso")
+ISO = "/tmp/xili-text.iso"
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 SERIAL = "/tmp/xili-wm-serial.log"
@@ -90,7 +90,7 @@ def build():
     env = dict(os.environ)
     env["XILI_INITRD"] = INITRD
     env["XILI_USERLAND"] = PROBE_NAME
-    for target in ("build", "iso-uefi"):
+    for target in ("iso-text",):
         res = subprocess.run(["make", target], cwd=REPO, env=env,
                              capture_output=True, text=True)
         if res.returncode != 0:

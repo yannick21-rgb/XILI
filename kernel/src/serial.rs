@@ -23,7 +23,17 @@ pub fn init() {
 }
 
 pub fn write_byte(byte: u8) {
-    while inb(COM1 + 5) & 0x20 == 0 {}
+    // Attente bornée du THR vide (LSR bit 5). Sur une machine où le
+    // port COM1 n'est pas câblé, la lecture du LSR renvoie 0x00 (ou
+    // 0xFF) : une boucle infinie figerait le boot à la toute première
+    // impression (main.rs:131), avant framebuffer et clavier — Caps
+    // Lock muet, écran bleu figé. 10 000 itérations ≫ 1 ms, soit
+    // bien plus que les 87 µs/octet de 115200 bauds.
+    for _ in 0..10_000u32 {
+        if inb(COM1 + 5) & 0x20 != 0 {
+            break;
+        }
+    }
     outb(COM1, byte);
 }
 

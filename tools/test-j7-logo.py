@@ -33,7 +33,7 @@ def main():
         "qemu-system-x86_64", "-machine", "q35",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={CODE}",
         "-drive", f"if=pflash,format=raw,unit=1,file={VARS}",
-        "-cdrom", str(ROOT / "xili-uefi.iso"), "-m", "512M",
+        "-cdrom", str(ROOT / "xili.iso"), "-m", "512M",
         "-display", "none", "-serial", f"file:{SERIAL}",
         "-monitor", "stdio", "-no-reboot",
     ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)

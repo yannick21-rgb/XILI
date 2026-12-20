@@ -16,10 +16,12 @@ def parse(data: bytes) -> list[tuple[str, int, int]]:
     while off + 110 <= len(data):
         if data[off : off + 6] != b"070701":
             break
-        filesize = int(data[off + 54 : off + 62], 16)
-        namesize = int(data[off + 94 : off + 102], 16)
-        name_off = (off + 110 + 3) & ~3
-        name = data[name_off : name_off + namesize]
+        filesize = int(data[off + 54:off + 62], 16)
+        namesize = int(data[off + 94:off + 102], 16)
+        # Le nom commence juste apres l'en-tete de 110 octets ; l'alignement
+        # sur 4 s'applique a la DONNEE, pas au nom (cf. mk-initrd.py).
+        name_off = off + 110
+        name = data[name_off:name_off + namesize]
         data_off = (name_off + namesize + 3) & ~3
         entries.append((name.split(b"\x00")[0].decode(), data_off, filesize))
         if name.startswith(b"TRAILER!!!"):

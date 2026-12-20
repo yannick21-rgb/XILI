@@ -12,7 +12,7 @@ import sys
 import time
 
 REPO = sys.argv[1] if len(sys.argv) > 1 else "/home/jhpy/XILI"
-ISO = os.path.join(REPO, "xili-uefi.iso")
+ISO = "/tmp/xili-text.iso"
 SERIAL = "/tmp/xili-cursor-serial.log"
 MON = "/tmp/xili-cursor-mon.sock"
 QMP = "/tmp/xili-cursor-qmp.sock"

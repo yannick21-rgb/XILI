@@ -337,8 +337,21 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     console::print(format_args!(
         "J2.6b: attente de {} ticks (debut={})...", 3, ticks_start
     ));
-    while irq::ticks() - ticks_start < 3 {
-        unsafe { asm!("hlt") }
+    // Attente bornée : si l'IRQ0 n'arrive jamais sur un matériel
+    // réel, une boucle hlt infinie figerait le boot avant l'écran
+    // (bleu figé, Caps Lock muet). On spinnne avec `pause` au lieu
+    // de `hlt` pour que la garde progresse même si les
+    // interruptions sont muettes ; si les ticks arrivent (cas
+    // normal), la boucle sort en ~30 ms comme avant.
+    let mut guard = 0u32;
+    while irq::ticks() - ticks_start < 3 && guard < 500_000_000 {
+        unsafe { asm!("pause") };
+        guard += 1;
+    }
+    if irq::ticks() - ticks_start < 3 {
+        console::print(format_args!(
+            "\nAVERT: timer IRQ muet (0 tick apres garde) — on continue sans lui\n"
+        ));
     }
     let ticks_end = irq::ticks();
     console::print(format_args!("te={}\n", ticks_end));
@@ -358,8 +371,17 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
     // Sinon r12 est corrompu → '!'.
     // On attend 8 ticks pour laisser tous les workers (H/M/L) tourner.
     let t7 = irq::ticks();
-    while irq::ticks() - t7 < 8 {
-        unsafe { asm!("hlt") }
+    // Même garde que J2.6b : jamais de boucle d'attente de tick
+    // infinie sur matériel réel (voir plus haut).
+    let mut guard2 = 0u32;
+    while irq::ticks() - t7 < 8 && guard2 < 500_000_000 {
+        unsafe { asm!("pause") };
+        guard2 += 1;
+    }
+    if irq::ticks() - t7 < 8 {
+        console::print(format_args!(
+            "\nAVERT: timer muet pendant J2.7b — suite du boot\n"
+        ));
     }
     console::print(format_args!(
         "J2.7b: planificateur + GPR sauvegardes actifs (workers H/M/L).\n"
@@ -595,10 +617,29 @@ pub extern "C" fn kernel_main(magic: u32, mbi: u32) -> ! {
             }
         }
 
-        // Si XILI_USERLAND est défini (ex: XILI_USERLAND=probe_j7d), on
-        // lance ce programme à la place du shell — utilisé par les portes
-        // d'acceptation. Sinon : BusyBox en mode smoke, ou shell interactif.
-        let userland = match option_env!("XILI_USERLAND") {
+        // Sélection du userland :
+        //   1. XILI_USERLAND explicite (portes de test, ex: probe_j7d) ;
+        //   2. "auto" (ISO de démonstration) : argument `xili.userland=...`
+        //      de la ligne de commande, sinon bureau si framebuffer, sinon
+        //      shell + second processus J3.6 ;
+        //   3. sinon : comportement historique (BusyBox smoke ou spin + shell).
+        let userland: Option<&'static str> = match option_env!("XILI_USERLAND") {
+            Some("auto") => {
+                if unsafe { crate::fb::is_ready() } {
+                    Some("desktop.elf")
+                } else {
+                    // Repli texte : shell + second processus J3.6, comme un
+                    // build normal (le bureau n'existe pas sans framebuffer).
+                    if let Some(id) =
+                        unsafe { syscall::spawn_user(b"spin.elf", USER_STACK_BASE + 8192) }
+                    {
+                        console::print(format_args!(
+                            "J3.6: second processus utilisateur (tache {id}) pret\n"
+                        ));
+                    }
+                    run_initrd_elf("shell.elf", user_stack_top);
+                }
+            }
             Some(s) if !s.is_empty() => Some(s),
             _ => None,
         };

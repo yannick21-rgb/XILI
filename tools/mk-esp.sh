@@ -45,8 +45,12 @@ mformat -i "$WORK/part.img" -F -v XILI :: >/dev/null
 
 # 3. GRUB standalone UEFI, avec le module de partitionnement et un chemin relatif.
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/boot/grub"
-cp "$ROOT/boot/grub-uefi.cfg" "$WORK/esp/boot/grub/grub.cfg"
+# Entree par defaut : shell (le test UEFI valide le chemin texte ; le bureau
+# reste disponible via l'entree du menu).
+{ echo "search --set=root --file /boot/kernel"; 
+  sed -e 's/^set default=0/set default=1/' -e 's/^set timeout=3/set timeout=0/' "$ROOT/boot/grub.cfg"; } > "$WORK/esp/boot/grub/grub.cfg"
 cp "$ROOT/target/x86_64-unknown-linux-gnu/release/kernel" "$WORK/esp/boot/kernel"
+cp "/tmp/kernel-shell" "$WORK/esp/boot/kshell"
 ( cd "$WORK/esp" && grub-mkstandalone -O x86_64-efi --modules=part_msdos \
     -o "$WORK/BOOTX64.EFI" boot/grub/grub.cfg ) >/dev/null 2>&1
 
@@ -55,6 +59,7 @@ mmd -i "$WORK/part.img" ::EFI ::EFI/BOOT ::boot ::boot/grub
 mcopy -i "$WORK/part.img" "$WORK/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$WORK/part.img" "$WORK/esp/boot/grub/grub.cfg" ::/boot/grub/grub.cfg
 mcopy -i "$WORK/part.img" "$WORK/esp/boot/kernel" ::/boot/kernel
+mcopy -i "$WORK/part.img" "$WORK/esp/boot/kshell" ::/boot/kshell
 
 # 5. Injecter la partition dans le disque, à son offset.
 dd if="$WORK/part.img" of="$WORK/disk.img" bs=512 seek="$PART_START" \

@@ -24,14 +24,14 @@ def main():
     for path in (BIOS_SERIAL, BIOS_SCREEN):
         path.unlink(missing_ok=True)
 
-    subprocess.run(["make", "iso-desktop"], cwd=ROOT, check=True)
+    subprocess.run(["make", "iso"], cwd=ROOT, check=True)
 
     shutil.copyfile(VARS_TEMPLATE, VARS)
     qemu = subprocess.Popen([
         "qemu-system-x86_64", "-machine", "q35",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={CODE}",
         "-drive", f"if=pflash,format=raw,unit=1,file={VARS}",
-        "-cdrom", str(ROOT / "xili-desktop-uefi.iso"), "-m", "512M",
+        "-cdrom", str(ROOT / "xili.iso"), "-m", "512M",
         "-display", "none", "-serial", f"file:{SERIAL}",
         "-monitor", "stdio", "-no-reboot",
     ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -98,7 +98,7 @@ def main():
     # Même image en BIOS/SeaBIOS : le tag framebuffer Multiboot2 demande VBE.
     qemu_bios = subprocess.Popen([
         "qemu-system-x86_64", "-machine", "pc",
-        "-cdrom", str(ROOT / "xili-desktop-uefi.iso"), "-m", "512M",
+        "-cdrom", str(ROOT / "xili.iso"), "-m", "512M",
         "-display", "none", "-serial", f"file:{BIOS_SERIAL}",
         "-monitor", "stdio", "-no-reboot",
     ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,

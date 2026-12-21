@@ -50,20 +50,23 @@ entièrement `no_std` et n'utilise que `core`.
 
 ```bash
 make build        # compile le noyau
-make iso          # construit xili.iso (BIOS)
-make iso-uefi     # construit xili-uefi.iso (UEFI, ISO hybride)
-make iso-desktop  # ISO complète : bureau UEFI/GOP ou BIOS/VBE, shell de repli
+make iso          # xili.iso unique hybride (BIOS + UEFI) : bureau par
+                  # défaut, entrée « shell » en second
+make iso-text     # ISO de test : entrée par défaut « shell » (portes texte)
 make esp          # construit xili-esp.img (UEFI, vraie ESP)
-make run          # boote dans QEMU avec affichage + série
+make run          # boote xili.iso dans QEMU (affichage + série)
 make run-headless # boote sans affichage (série dans le terminal)
-make run-uefi     # boote l'ISO UEFI sous OVMF
+make run-uefi     # boote xili.iso sous OVMF (UEFI)
 make run-esp      # boote l'ESP sous OVMF
 make test         # BIOS : mémoire, tâches, shell et PS/2
-make test-uefi    # UEFI : les deux chemins sous OVMF (ISO + ESP)
+make test-uefi    # UEFI : ISO de test + ESP sous OVMF
+make test-uefi-hybrid # UEFI : xili.iso hybride (bureau) sous OVMF
 make test-storage # IDE/ext2 de démonstration
 make test-net     # détection de virtio-net seulement
+make test-wm      # protocole /dev/wm de bout en bout (J7.4)
+make test-barre   # barre haute du bureau — gate P1 (DESIGN.md §10.1)
 make test-j7-cursor # déplacement du curseur sous QEMU/OVMF
-make test-desktop # vérifie logo + 6 icônes UEFI/GOP et BIOS/VBE sous QEMU
+make test-desktop # session graphique userland : logo + icônes, GOP et VBE
 make test-j7-logo # vérifie le logo XILI sous QEMU/OVMF
 make test-busybox # smoke test BusyBox sh -c + echo
 make test-busybox-exit # BusyBox sh -c 'exit 42'
@@ -82,9 +85,9 @@ os/
 ├── Cargo.toml              # workspace
 ├── Makefile                # build, ISO, QEMU, test
 ├── .cargo/config.toml      # cible de compilation
-├── boot/grub.cfg           # configuration GRUB (BIOS)
-├── boot/grub-uefi.cfg      # configuration GRUB (UEFI)
+├── boot/grub.cfg           # configuration GRUB (BIOS + UEFI, menu bureau/shell)
 ├── tools/mk-esp.sh         # construit une ESP UEFI bootable
+├── tools/initrd-add.py     # fusionne desktop.elf dans l'initrd
 ├── kernel/
 │   ├── Cargo.toml
 │   ├── linker.ld           # layout mémoire du noyau

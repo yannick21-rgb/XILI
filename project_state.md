@@ -25,10 +25,14 @@ datés et l'historique.
   les indicateurs), P4 (mosaïque §10.6), P5 (thème clair complet +
   mouvement §7).
 
-## ISO desktop autonome
+## ISO unique (fusion BIOS/UEFI)
 
-- `make iso-desktop` produit `xili-desktop-uefi.iso` : l'ISO hybride contient GRUB,
-  le noyau, le logo embarqué, `desktop.elf` et `shell.elf` dans l'initrd.
+- `make iso` produit `xili.iso` : une ISO hybride unique (BIOS + UEFI) avec un
+  menu GRUB à deux entrées — « bureau (défaut) » et « shell (texte) ». L'initrd
+  fusionné contient l'initrd de référence + `desktop.elf` ; le noyau compilé
+  `XILI_USERLAND=auto` choisit le userland au boot (bureau si framebuffer,
+  sinon shell). `make iso-text` construit la variante de test (entrée shell
+  par défaut).
 - `make test-desktop` : **réussi** sous QEMU en UEFI/GOP et BIOS/VBE. Les deux
   chemins vérifient la capture 1024×768, le logo et les six icônes userland.
 - L'en-tête Multiboot2 demande maintenant le framebuffer 1024×768×32,

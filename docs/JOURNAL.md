@@ -1,3 +1,36 @@
+## 2026-12-21 — ISO unique fusionnée + garde-fous de boot matériel réel
+
+- **Fusion des 3 ISO** : `make iso` produit un `xili.iso` hybride
+  BIOS/UEFI unique, menu GRUB à deux entrées (« bureau (défaut) » puis
+  « shell (texte) »), initrd fusionné via `tools/initrd-add.py`
+  (+ `desktop.elf`) et noyau `XILI_USERLAND=auto` qui choisit le userland
+  au boot (bureau si framebuffer, sinon shell). Les cibles `iso-uefi` et
+  `iso-desktop` disparaissent ; `make iso-text` fournit l'ISO de test
+  (entrée shell par défaut) pour les portes texte.
+- **Boot matériel réel (HP, UEFI)** : écran bleu uniforme figé, Caps Lock
+  mort — blocage avant `ps2::init`. Deux boucles infinies identifiées et
+  bornées : l'attente TX série (`serial.rs`, le bit 5 du LSR ne se lève
+  jamais sans UART câblé → blocage à la toute première impression) et les
+  attentes de ticks timer (`main.rs` J2.6b/J2.7b : `hlt` remplacé par
+  `pause` + garde 500 M itérations + message `AVERT` si le timer muet).
+- **Passage de variables** : `kernel-merged`/`kernel-shell` laissent
+  `XILI_USERLAND` et `XILI_INITRD` surchargeables par l'environnement —
+  sans cela `make test-wm` ne retrouvait plus `wm_demo` dans l'initrd
+  (le Makefile fusionné les écrasait).
+- **Nettoyage post-fusion** : `boot/grub-uefi.cfg` supprimé (inutilisé),
+  `test-uefi-hybrid` rebranché sur `xili.iso` (l'ISO hybride livrée, et non
+  l'ISO de test), `clean` sans `iso-uefi` + `target-shell`, README /
+  AUTOMATION / project_state / automatiser_construction.sh alignés sur les
+  cibles réelles.
+- **Validation** : `test`, `test-storage`, `test-net`, `test-uefi`
+  (ISO + ESP), `test-uefi-hybrid`, `test-j7-cursor`, `test-j7-logo`,
+  `test-wm`, `test-desktop`, `test-barre` — **10/10 OK**.
+- **Reste** : reflasher `xili.iso` sur le HP réel pour confirmer que le
+  boot atteint le bureau (correctifs série/timer = candidat n° 1). Si le
+  bleu persiste, isoler ensuite `fb::init` / le GOP.
+
+---
+
 ## 2026-12-20 — P1 : barre haute du bureau (DESIGN.md §10.1)
 
 - **Portée** : la structure du bureau est maintenant celle de la maquette

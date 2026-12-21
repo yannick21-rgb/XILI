@@ -39,7 +39,7 @@ cd ~/XILI
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │  1. Build du noyau          → cargo build --release         │
-│  2. Construction des artéfacts│  make iso + iso-uefi + esp  │
+│  2. Construction des artéfacts│  make iso + esp            │
 │  3. Exécution des tests     → make test, test-storage,      │
 │                              test-net, test-uefi,            │
 │                              test-uefi-hybrid, test-barre,   │

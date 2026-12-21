@@ -75,16 +75,13 @@ build_artifacts() {
     echo "=== Étape 2 : Construction des artefacts ==="
     cd "$PROJECT_DIR"
 
-    echo "--- ISO (BIOS) ---"
+    echo "--- ISO unique (BIOS + UEFI, bureau par défaut) ---"
     make iso 2>&1 | tail -3
-
-    echo "--- ISO UEFI ---"
-    make iso-uefi 2>&1 | tail -3
 
     echo "--- ESP (UEFI disk) ---"
     make esp 2>&1 | tail -3
 
-    echo "✅ Artéfacts construits : $(ls -lh xili.iso xili-uefi.iso xili-esp.img 2>/dev/null | awk '{print $5}' | tr '\n' ' ')"
+    echo "✅ Artéfacts construits : $(ls -lh xili.iso xili-esp.img 2>/dev/null | awk '{print $5}' | tr '\n' ' ')"
 }
 
 # =============================================================================

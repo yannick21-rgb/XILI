@@ -405,4 +405,4 @@ test-musl-cat:
 
 clean:
 	cargo clean
-	rm -rf iso iso-uefi $(ISO) $(ESP_IMG) ovmf-vars.fd
+	rm -rf iso $(ISO) $(ESP_IMG) ovmf-vars.fd target-shell
